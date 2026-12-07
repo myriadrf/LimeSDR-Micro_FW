@@ -282,25 +282,6 @@ int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint3
     return result;
 }
 
-static lime_Result cgen_setup(struct lms7002m_context *soc, uint32_t dcs_freq)
-{
-    log_info("Config MCLK1/DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
-    // enable ADC/DAC just in case if previous firmware had them disabled.
-    // So clock would remain available when changing CGEN mux'es
-    lms7002m_spi_write(rfsoc, 0x0082, 0x000B);
-
-    lms7002m_spi_modify_csr(rfsoc, LMS7002M_EN_ADCCLKH_CLKGN, 0x1); // FCLKH to DAC
-    lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, 0x2); // divide ADC clock by 4
-    lms7002m_spi_modify_csr(rfsoc, LMS7002M_MCLK1SRC, 0x2); // switch MCLK1 clock source to TxTSPCLKA
-    lime_Result result = lms7002m_set_frequency_cgen(rfsoc, dcs_freq);
-    if (result != lime_Result_Success)
-    {
-        log_err("MCLK1 fail" LOG_EOL);
-        return lime_Result_Error;
-    }
-    return result;
-}
-
 int limesdr_micro_initialize(void)
 {
     // Enable LMS7002M transmitter, PHYTimer 19, controls LMS_TXEN pin
@@ -337,9 +318,14 @@ int limesdr_micro_initialize(void)
 #else
         UseExternalReferenceClock(false);
 #endif
-        lime_Result result = cgen_setup(rfsoc, LA9310_DCS_CLK_HZ);
+        log_info("Config MCLK1/DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
+        lms7002m_spi_modify_csr(rfsoc, LMS7002M_EN_ADCCLKH_CLKGN, 0x0); // FCLKH to ADC
+        lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, 0x2); // divide clock by 4
+        lms7002m_spi_modify_csr(rfsoc, LMS7002M_MCLK1SRC, 0x3); // switch MCLK1 clock source to RxTSPCLKA
+        lime_Result result = lms7002m_set_frequency_cgen(rfsoc, 4 * LA9310_DCS_CLK_HZ);
         if (result != lime_Result_Success)
         {
+            log_err("MCLK1 fail" LOG_EOL);
             return -1;
         }
     }
@@ -366,9 +352,15 @@ int limesdr_micro_initialize(void)
         DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LMS7002M_SPI_SPEED_HZ);
 
         // no need to reinitialize power regulators, they are not modified after initial setup, so should be good from previous run
-        lime_Result result = cgen_setup(rfsoc, LA9310_DCS_CLK_HZ);
+        log_info("Config DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
+        lms7002m_spi_modify_csr(rfsoc, LMS7002M_EN_ADCCLKH_CLKGN, 0x0); // FCLKH to ADC
+        lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, 0x2); // divide clock by 4
+        lms7002m_spi_modify_csr(rfsoc, LMS7002M_MCLK1SRC, 0x3); // switch MCLK1 clock source to RxTSPCLKA
+        // platform clock is already running from CGEN
+        lime_Result result = set_platform_clock_from_cgen(4 * LA9310_DCS_CLK_HZ);
         if (result != lime_Result_Success)
         {
+            log_err("MCLK1 fail" LOG_EOL);
             return -1;
         }
 
@@ -385,21 +377,20 @@ int limesdr_micro_initialize(void)
 
     // clang-format off
     const uint16_t defaults[] = {
-        0x0020, 0xFFFF, // MAC write to both channels
-        0x00A6, 0x000F, // LDO
-        0x010A, 0xD54C, // TBB, connect to external DAC
+    // { 0x0082, 0x803E }, // Power down AFE ADCs/DACs
+        0x0020, 0xFFFD,
+        0x00A6, 0x000F,
+        0x010A, 0xD54C,
+        0x010C, 0x8865,
+        0x010D, 0x011A,
         0x010F, 0x3142,
         0x0110, 0x2B14,
         0x0111, 0x0000,
         0x0112, 0x000C,
-        0x0115, 0x000D, // RBB power down
+        0x0115, 0x000D,
         0x0118, 0x418C,
-        0x0119, 0xD28C, // RBB use external ADC
+        0x0119, 0xD28C,
         0x0120, 0x29DC,
-        0x0200, 0x0080, // Disable TxTSP
-        0x0400, 0x0080, // Disable RxTSP
-        0x0082, 0x001B, // Power down AFE ADCs, reduce DAC current, DAC must remain enabled for MCLK1 to work
-        0x0020, 0xFFFD, // MAC to channel A
     };
     // clang-format on
 
