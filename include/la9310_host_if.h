@@ -7,13 +7,13 @@
 
 #include <stdint.h>
 
-#define LA9310_MAX_SCRATCH_BUF_SIZE (256 * 1024 * 1024)
-
 /*Common Addresses and offsets*/
 /* PCIe outbound window base address for address allocator */
 #define PCI_OUTBOUND_WINDOW_BASE_ADDR 0xA0000000
-#define LA9310_EP_DMA_BUF_PHYS_ADDR PCI_OUTBOUND_WINDOW_BASE_ADDR
-#define LA9310_EP_TOHOST_MSI_PHY_ADDR (LA9310_EP_DMA_BUF_PHYS_ADDR + LA9310_MAX_SCRATCH_BUF_SIZE)
+
+/* The M4 writes its MSIs to the page at LA9310_EP_TOHOST_MSI_PHY_ADDR, the NIC-301's PCIe MSI allocation, which the
+ * host driver maps to the host's MSI page with iATU outbound region 0 */
+#define LA9310_EP_TOHOST_MSI_PHY_ADDR 0x5FFF0000
 
 /* Scratch registers for Host <> LA9310 boot hand shake and host interface discovery */
 #define LA9310_BOOT_HSHAKE_SCRATCH_REG 1
@@ -48,7 +48,7 @@ struct la9310_msi_events {
     uint32_t event_count; /* LA9310_EVENT_COUNT of the firmware */
     uint32_t msi_count; /* total number of MSIs that the M4 sent, for debugging */
     /* MSI configuration cache */
-    uint32_t msi_addr; /* M4 address that MSIs are written to: LA9310_EP_TOHOST_MSI_PHY_ADDR window + offset of the
+    uint32_t msi_addr; /* M4 address that MSIs are written to: LA9310_EP_TOHOST_MSI_PHY_ADDR page + offset of the
                           host's MSI address in its 4K page, 0 if MSI is disabled */
     uint32_t msi_data; /* message data of vector 0, vector v is sent as msi_data | v */
     uint32_t msi_vector_count; /* vectors that the host enabled, a power of 2 */
