@@ -52,12 +52,14 @@ SECTIONS
     *(.eh_frame)
   } > m_tcml AT > fw_image
 
-  .ARM.extab :
+  /* The loader copies the image to TCML as one block, so every loaded section must sit at the same offset in the
+     image as in TCML: ALIGN_WITH_INPUT pads the image (LMA) together with the section's alignment in TCML (VMA). */
+  .ARM.extab : ALIGN_WITH_INPUT
   {
     *(.ARM.extab* .gnu.linkonce.armextab.*)
   } > m_tcml AT > fw_image
 
-  .ARM :
+  .ARM : ALIGN_WITH_INPUT
   {
     *(.ARM.exidx*)
   } > m_tcml AT > fw_image
@@ -86,7 +88,7 @@ SECTIONS
     __CTOR_END__ = .;
   } > m_tcml AT > fw_image
 
-  .dtors :
+  .dtors : ALIGN_WITH_INPUT
   {
     __DTOR_LIST__ = .;
     KEEP (*crtbegin.o(.dtors))
@@ -97,14 +99,14 @@ SECTIONS
     __DTOR_END__ = .;
   } > m_tcml AT > fw_image
 
-  .preinit_array :
+  .preinit_array : ALIGN_WITH_INPUT
   {
     PROVIDE_HIDDEN (__preinit_array_start = .);
     KEEP (*(.preinit_array*))
     PROVIDE_HIDDEN (__preinit_array_end = .);
   } > m_tcml AT > fw_image
 
-  .init_array :
+  .init_array : ALIGN_WITH_INPUT
   {
     PROVIDE_HIDDEN (__init_array_start = .);
     KEEP (*(SORT(.init_array.*)))
@@ -112,7 +114,7 @@ SECTIONS
     PROVIDE_HIDDEN (__init_array_end = .);
   } > m_tcml AT > fw_image
 
-  .fini_array :
+  .fini_array : ALIGN_WITH_INPUT
   {
     PROVIDE_HIDDEN (__fini_array_start = .);
     KEEP (*(SORT(.fini_array.*)))
@@ -123,7 +125,7 @@ SECTIONS
 
   __etext = .;    /* define a global symbol at end of code */
 
-  .data :
+  .data : ALIGN_WITH_INPUT
   {
     . = ALIGN(4);
     __DATA_RAM = .;
