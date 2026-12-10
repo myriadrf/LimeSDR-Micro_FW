@@ -12,6 +12,8 @@
 #include "phytimer.h"
 #include "la9310_host_if.h"
 #include "limesdr_micro.h"
+#include "m4_commands.h"
+#include "eeprom.h"
 
 #include "limesuiteng/embedded/lms7002m/lms7002m.h"
 #include "lms7002m/spi.h"
@@ -282,6 +284,17 @@ int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint3
     return result;
 }
 
+uint32_t limesdr_micro_load_vco_csw_models(void)
+{
+    _Static_assert(LIMESDR_MICRO_EEPROM_VCO_CSW_MODELS_SIZE == LMS7002M_VCO_CSW_MODELS_SIZE, "models size mismatch");
+    uint8_t data[LMS7002M_VCO_CSW_MODELS_SIZE];
+    const bool read = EEPROM_Read(LIMESDR_MICRO_EEPROM_VCO_CSW_MODELS_ADDRESS, data, sizeof(data));
+    uint8_t stored = 0;
+    lms7002m_load_vco_csw_models(rfsoc, read ? data : NULL, &stored);
+    log_info("VCO CSW models from EEPROM: 0x%02x" LOG_EOL, stored);
+    return stored;
+}
+
 int limesdr_micro_initialize(void)
 {
     // Enable LMS7002M transmitter, PHYTimer 19, controls LMS_TXEN pin
@@ -303,6 +316,7 @@ int limesdr_micro_initialize(void)
         iLa9310_I2C_Init(LA9310_FSL_I2C1, I2C_CLOCK_IN_FROM_PLATFORM(PRE_BOOT_PLATFORM_CLK_HZ), LA9310_I2C_FREQ);
         initialize_i2c_expander(LA9310_FSL_I2C1);
         initialize_power_regulators(LA9310_FSL_I2C1);
+        limesdr_micro_load_vco_csw_models(); // before the first CGEN tuning
 
         DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(PRE_BOOT_PLATFORM_CLK_HZ), LMS7002M_SPI_SPEED_HZ);
 
@@ -347,6 +361,9 @@ int limesdr_micro_initialize(void)
         const uint32_t cgen_freq = lms7002m_get_frequency_cgen(rfsoc); // CGEN freq is same as LA9310 platform
         g_la9310_current_platform_clk_hz = cgen_freq;
         log_info("Current DCS_CLK:%lu" LOG_EOL, g_la9310_current_platform_clk_hz / 4);
+        // the models are needed for the first CGEN tuning, before the I2C bus is set up for the new platform clock
+        iLa9310_I2C_Init(LA9310_FSL_I2C1, I2C_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LA9310_I2C_FREQ);
+        limesdr_micro_load_vco_csw_models();
 
         // set comms to known speeds
         DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LMS7002M_SPI_SPEED_HZ);

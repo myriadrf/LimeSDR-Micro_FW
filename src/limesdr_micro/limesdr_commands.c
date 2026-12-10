@@ -128,7 +128,7 @@ void LMS64C_I2CRead(const struct LMS64CPacket* packet, struct LMS64CPacket* resp
 uint16_t ReadXODAC_EEPROM()
 {
     uint16_t dac_value = 0;
-    EEPROM_Read(0xFFFE, &dac_value, 2);
+    EEPROM_Read(LIMESDR_MICRO_EEPROM_XO_DAC_ADDRESS, &dac_value, 2);
     return dac_value;
 }
 
@@ -252,7 +252,11 @@ void LMS64C_MemoryWrite(const struct LMS64CPacket* packet, struct LMS64CPacket* 
         return;
     }
 
-    EEPROM_Write(address, data, size);
+    if (size > sizeof(packet->payload) - 24 || !EEPROM_Write(address, data, size))
+    {
+        responsePacket->status = cmd_status_Error;
+        return;
+    }
     responsePacket->status = cmd_status_Completed;
 }
 
@@ -274,7 +278,11 @@ void LMS64C_MemoryRead(const struct LMS64CPacket* packet, struct LMS64CPacket* r
         return;
     }
 
-    EEPROM_Read(address, &responsePacket->payload[24], size);
+    if (size > sizeof(responsePacket->payload) - 24 || !EEPROM_Read(address, &responsePacket->payload[24], size))
+    {
+        responsePacket->status = cmd_status_Error;
+        return;
+    }
     responsePacket->status = cmd_status_Completed;
 }
 
@@ -587,6 +595,13 @@ static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
             response.locked = locked ? 1 : 0;
         else
             response.result = lime_Result_IOFailure;
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_EEPROM_RELOAD: {
+        struct eeprom_reload_payload response = { .result = lime_Result_Success, .vco_csw_models = 0 };
+        response.vco_csw_models = limesdr_micro_load_vco_csw_models();
         memcpy((void *)desc->data, &response, sizeof(response));
         status = LA9310_SW_CMD_STATUS_DONE;
         break;

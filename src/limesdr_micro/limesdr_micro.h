@@ -25,6 +25,10 @@ int LMS64C_protocol_init(void);
 extern uint8_t hardware_version;
 
 int limesdr_micro_initialize(void);
+/// Loads the LMS7002M VCO CSW prediction models stored in the EEPROM, models that are not stored (or all of them if the
+/// stored block is not valid) get the built-in defaults. Needs the I2C bus initialized.
+/// @return bit per enum lms7002m_vco_csw_model_id, set if the model was loaded from the EEPROM
+uint32_t limesdr_micro_load_vco_csw_models(void);
 /// @param adc_rate_mask, dac_rate_mask Converters that run at half of DCS_CLK, a set bit selects half rate.
 int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint32_t dac_rate_mask);
 
