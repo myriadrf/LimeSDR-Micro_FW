@@ -37,6 +37,21 @@ struct i2c_speed_status_payload;
 void limesdr_micro_spi_speed(const struct spi_speed_payload *request, struct spi_speed_status_payload *status);
 void limesdr_micro_i2c_speed(const struct i2c_speed_payload *request, struct i2c_speed_status_payload *status);
 
+struct sx_frequency_payload;
+struct sx_frequency_status_payload;
+// LIME_M4_SET_FREQUENCY_SX: tunes the LMS7002M synthesizer and sets its TDD mode, reports the result and timing
+void limesdr_micro_set_frequency_sx(const struct sx_frequency_payload *request, struct sx_frequency_status_payload *status);
+
+struct lms7002m_poll_payload;
+struct lms7002m_poll_status_payload;
+// LIME_M4_LMS7002M_POLL
+void limesdr_micro_lms7002m_poll(const struct lms7002m_poll_payload *request, struct lms7002m_poll_status_payload *status);
+
+struct LA931xDspiInstance;
+/// LMS7002M SPI frames (bit 31 write, address 30:16, data 15:0), each with its own chip select. miso receives the data
+/// of the read frames. @return 0, or -1 on a DSPI timeout
+int32_t lms7002m_spi_frames(struct LA931xDspiInstance *dspi, const uint32_t *mosi, uint32_t *miso, uint32_t count);
+
 // Sets the SPI and I2C bus dividers for a new LA9310 platform clock.
 void limesdr_micro_set_bus_clocks(uint32_t platform_clock);
 

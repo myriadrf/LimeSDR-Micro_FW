@@ -14,6 +14,7 @@
 #include "limesdr_micro.h"
 #include "m4_commands.h"
 #include "eeprom.h"
+#include "profiling.h"
 
 #include "limesuiteng/embedded/lms7002m/lms7002m.h"
 #include "lms7002m/spi.h"
@@ -46,10 +47,17 @@ extern void SetXODAC(uint16_t value);
 
 uint8_t hardware_version = 0;
 
+// LMS7002M driver statistics, for LIME_M4_SET_FREQUENCY_SX
+static uint32_t spi_stat_frames = 0;
+static uint32_t spi_stat_cycles = 0;
+static uint32_t sleep_stat_cycles = 0;
+
 // ARM bare metal does not have usleep(), it's used within lms7002m procedures
 void usleep(int microSeconds)
 {
+    const uint32_t start = profiling_cycles_read();
     vUDelay(microSeconds);
+    sleep_stat_cycles += profiling_cycles_elapsed(start);
 }
 
 static int i2c_write8(int module, uint32_t i2c_moduleAddress, uint8_t addr, uint8_t value)
@@ -62,75 +70,71 @@ static inline int i2c_read8(int module, uint32_t i2c_moduleAddress, uint8_t addr
     return iLa9310_I2C_Read(module, i2c_moduleAddress, addr, LA9310_I2C_DEV_OFFSET_LEN_1_BYTE, value, 1);
 }
 
-int32_t spi_lms7002m_write(la9310_dspi_t *dspi, uint16_t addr, uint16_t value)
+// Reads of the DSPI status register without progress before a transfer is given up (a few ms)
+#define LMS7002M_SPI_POLL_LIMIT 100000
+
+static void spi_flush_fifos(struct DspiReg *regs)
 {
-    int32_t j = 0;
-    uint8_t ucData[4];
-
-    const uint32_t data = (1 << 31) | (addr << 16) | (value);
-    // MSB goes first
-    for (int i = 3; i >= 0; i--)
-    {
-        ucData[j] = (data >> (i * 8)) & 0xFF;
-        j++;
-    }
-
-    int32_t iRet = lDspiPush(dspi, DSPI_CS0, DSPI_DEV_WRITE, ucData, 4);
-    if (0 > iRet)
-        log_err("SPI_PUSH fail(%ld)" LOG_EOL, iRet);
-    return iRet;
+    const uint32_t mcr = in_dspile32(&regs->ulMcr);
+    out_le32(&regs->ulMcr, mcr | DSPI_MCR_HALT);
+    out_le32(&regs->ulMcr, mcr | DSPI_MCR_HALT | DSPI_MCR_CTXF | DSPI_MCR_CRXF);
+    out_le32(&regs->ulMcr, mcr & ~DSPI_MCR_HALT);
 }
 
-int32_t spi_lms7002m_read(la9310_dspi_t *dspi, uint16_t addr, uint16_t *value)
+// LMS7002M SPI frames: 32 bits, bit 31 set for a write, address in bits 30:16, data in 15:0. Each frame has its own
+// chip select (shadowed registers take effect at its end). Two frames are kept in flight, the TX FIFO holds four 16 bit
+// entries and a 32 bit frame (DSPI XSPI mode, CTAR frame size 32) takes two of them; each frame gives one RX entry.
+// miso, if not null, receives the read data of the read frames, the entries of the write frames are left as they are.
+// Returns 0, or -1 if the DSPI stopped making progress (its FIFOs are flushed then, the rest of the frames are lost).
+int32_t lms7002m_spi_frames(la9310_dspi_t *dspi, const uint32_t *mosi, uint32_t *miso, uint32_t count)
 {
-    uint8_t ucData[4];
+    struct DspiReg *regs = dspi->DspiRegs;
+    uint32_t sr = in_dspile32(&regs->ulSr);
+    if (DSPI_SR_TXCTR(sr) != 0 || DSPI_SR_RXCTR(sr) != 0)
+        spi_flush_fifos(regs); // left over from an earlier failed transfer
 
-    /* Push address to be read */
-    ucData[1] = addr;
-    ucData[0] = (addr >> 8);
-    int32_t iRet = lDspiPush(dspi, DSPI_CS0, DSPI_DEV_READ, ucData, 4);
-
-    if (0 > iRet)
+    uint32_t sent = 0;
+    uint32_t received = 0;
+    uint32_t polls = 0;
+    while (received < count)
     {
-        *value = 0xDEAD;
-        log_dbg("SPI_PUSH fail(%ld)" LOG_EOL, iRet);
-        return iRet;
+        sr = in_dspile32(&regs->ulSr);
+        if (DSPI_SR_RXCTR(sr) != 0)
+        {
+            const uint32_t rx = in_dspile32(&regs->ulRfr);
+            if (miso && !(mosi[received] & (1UL << 31)))
+                miso[received] = rx & 0xFFFF;
+            ++received;
+            polls = 0;
+        }
+        else if (sent < count && sent - received < 2 && DSPI_SR_TXCTR(sr) <= DSPI_TX_FIFO_SIZE - 2)
+        {
+            // same entry order as lDspiPush(): bits 15:0 first, then the command bits 31:16
+            const uint32_t frame = mosi[sent];
+            out_le32(&regs->ulTfr, DSPI_TFR_CS(DSPI_CS0) | (frame & 0xFFFF));
+            out_le32(&regs->ulTfr, DSPI_TFR_CS(DSPI_CS0) | (frame >> 16));
+            ++sent;
+            polls = 0;
+        }
+        else if (++polls > LMS7002M_SPI_POLL_LIMIT)
+        {
+            log_err("LMS7002M SPI timeout, %lu/%lu frames, SR %08lx" LOG_EOL, received, count, sr);
+            spi_flush_fifos(regs);
+            return -1;
+        }
     }
-
-    iRet = lDspiPop(dspi, ucData, 4);
-    if (0 > iRet)
-    {
-        *value = 0xBEEF;
-        log_dbg("SPI_POP fail(%ld)" LOG_EOL, iRet);
-        return iRet;
-    }
-    // index 0 should be ignored, this is outcome of above push operation
-    *value = (ucData[2] << 8) | (ucData[3]);
-    return iRet;
+    // the transfer flags are not used here, clear them for lDspiPush(), which waits for TCF
+    out_le32(&regs->ulSr, DSPI_SR_TCF | DSPI_SR_EOQF | DSPI_SR_RFDF);
+    return 0;
 }
 
 static int spi16_transact(const uint32_t *mosi, uint32_t *miso, uint32_t count, void *userData)
 {
-    struct LA931xDspiInstance *pDspiHandle = userData;
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        if (mosi[i] & (1 << 31))
-        {
-            uint16_t addr = mosi[i] >> 16;
-            addr &= 0x7FFF; // clear write bit for now
-            uint16_t value = mosi[i] & 0xFFFF;
-            spi_lms7002m_write(pDspiHandle, addr, value);
-        }
-        else
-        {
-            uint16_t addr = mosi[i] >> 16;
-            uint16_t value = 0;
-            spi_lms7002m_read(pDspiHandle, addr, &value);
-            if (miso)
-                miso[i] = value;
-        }
-    }
-    return 0;
+    const uint32_t start = profiling_cycles_read();
+    const int32_t ret = lms7002m_spi_frames(userData, mosi, miso, count);
+    spi_stat_cycles += profiling_cycles_elapsed(start);
+    spi_stat_frames += count;
+    return ret;
 }
 
 #define MCP23017_OLATA 0x14
@@ -302,6 +306,105 @@ void limesdr_micro_spi_speed(const struct spi_speed_payload *request, struct spi
     status->requested_hz = spi_speed_hz;
     status->input_hz = SPI_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz);
     status->sample = spi_sample;
+}
+
+void limesdr_micro_set_frequency_sx(const struct sx_frequency_payload *request, struct sx_frequency_status_payload *status)
+{
+    memset(status, 0, sizeof(*status));
+    status->core_clock_hz = M4_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz);
+    if (request->reserved != 0 || request->is_tx > 1)
+    {
+        status->result = lime_Result_InvalidValue;
+        return;
+    }
+    const bool is_tx = request->is_tx != 0;
+
+    // same steps as the host's LMS7002M_SDRDevice::SetFrequency(). The cycle counter wraps after 2^24 cycles
+    // (68 ms at 245.76 MHz), longer than an exhaustive CSW search.
+    spi_stat_frames = 0;
+    spi_stat_cycles = 0;
+    sleep_stat_cycles = 0;
+    const uint32_t start = profiling_cycles_read();
+    const uint64_t other_lo = lms7002m_get_frequency_sx(rfsoc, !is_tx);
+    const uint32_t tune_start = profiling_cycles_read();
+    const lime_Result result = lms7002m_set_frequency_sx(rfsoc, is_tx, request->frequency_hz);
+    status->tune_cycles = profiling_cycles_elapsed(tune_start);
+    // the read back LO frequency might not exactly match the requested one, compare with some margin
+    const uint64_t diff = other_lo > request->frequency_hz ? other_lo - request->frequency_hz : request->frequency_hz - other_lo;
+    const bool tdd = diff <= 20;
+    const lime_Result tdd_result = lms7002m_enable_sxtdd(rfsoc, tdd);
+    status->total_cycles = profiling_cycles_elapsed(start);
+    status->spi_frames = spi_stat_frames;
+    status->spi_cycles = spi_stat_cycles;
+    status->sleep_cycles = sleep_stat_cycles;
+
+    status->result = result != lime_Result_Success ? result : tdd_result;
+    status->tdd = tdd;
+    const enum lms7002m_channel saved_channel = lms7002m_get_active_channel(rfsoc);
+    lms7002m_set_active_channel(rfsoc, is_tx ? LMS7002M_CHANNEL_SXT : LMS7002M_CHANNEL_SXR);
+    status->sel_vco = lms7002m_spi_read_csr(rfsoc, LMS7002M_SEL_VCO);
+    status->csw_vco = lms7002m_spi_read_csr(rfsoc, LMS7002M_CSW_VCO);
+    lms7002m_set_active_channel(rfsoc, saved_channel);
+}
+
+_Static_assert(sizeof(struct lms7002m_poll_payload) <= sizeof(((struct la9310_sw_cmd_desc *)0)->data), "payload size");
+_Static_assert(sizeof(struct lms7002m_poll_status_payload) <= sizeof(((struct la9310_sw_cmd_desc *)0)->data), "payload size");
+_Static_assert(sizeof(struct sx_frequency_status_payload) <= sizeof(((struct la9310_sw_cmd_desc *)0)->data), "payload size");
+
+void limesdr_micro_lms7002m_poll(const struct lms7002m_poll_payload *request, struct lms7002m_poll_status_payload *status)
+{
+    memset(status, 0, sizeof(*status));
+    status->core_clock_hz = M4_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz);
+    if (request->write_count > LMS7002M_POLL_MAX_WRITES || request->duration_us > LMS7002M_POLL_MAX_DURATION_US)
+    {
+        status->result = lime_Result_InvalidValue;
+        return;
+    }
+    for (uint32_t i = 0; i < request->write_count; ++i)
+        if (!(request->frames[i] & (1UL << 31)))
+        {
+            status->result = lime_Result_InvalidValue;
+            return;
+        }
+
+    if (lms7002m_spi_frames(&g_dspi, request->frames, NULL, request->write_count) != 0)
+    {
+        status->result = lime_Result_IOFailure;
+        return;
+    }
+    const uint32_t start = profiling_cycles_read();
+    const uint32_t duration = request->duration_us * (status->core_clock_hz / 1000000);
+    const uint32_t frame = (uint32_t)(request->poll_address & 0x7FFF) << 16;
+    uint32_t previous = 0;
+    uint32_t elapsed = 0;
+    do
+    {
+        uint32_t value = 0;
+        if (lms7002m_spi_frames(&g_dspi, &frame, &value, 1) != 0)
+        {
+            status->result = lime_Result_IOFailure;
+            return;
+        }
+        elapsed = profiling_cycles_elapsed(start);
+        value &= request->poll_mask;
+        if (status->reads == 0 || value != previous)
+        {
+            if (status->reads != 0)
+            {
+                ++status->changes;
+                status->last_change_cycles = elapsed;
+            }
+            const uint32_t index = status->reads == 0 ? 0 : status->changes;
+            if (index < LMS7002M_POLL_MAX_CHANGES)
+            {
+                status->sample[index].cycles = elapsed;
+                status->sample[index].value = value;
+            }
+            previous = value;
+        }
+        ++status->reads;
+    } while (elapsed < duration);
+    status->result = lime_Result_Success;
 }
 
 void limesdr_micro_i2c_speed(const struct i2c_speed_payload *request, struct i2c_speed_status_payload *status)

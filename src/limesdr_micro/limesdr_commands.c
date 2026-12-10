@@ -34,8 +34,6 @@ static uint16_t xo_dac_value = 0;
 
 struct vspa_regs *vspa_csr = (struct vspa_regs *)VSPA_BASE_ADDR;
 
-extern int32_t spi_lms7002m_read( struct LA931xDspiInstance * pDspiHandle, uint16_t addr, uint16_t *value );
-extern int32_t spi_lms7002m_write( struct LA931xDspiInstance * pDspiHandle, uint16_t addr, uint16_t value );
 extern void UseExternalReferenceClock(bool external);
 extern int IsExternalRefClkUsed();
 extern void bootloader_reset_handler(void);
@@ -313,31 +311,42 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
     }
     case 0x21: // LMS7002_WR
     {
-        for (int i=0; i<packet->blockCount && i < sizeof(packet->payload)/sizeof(uint32_t); ++i)
+        uint32_t frames[sizeof(packet->payload) / sizeof(uint32_t)];
+        const uint32_t count = packet->blockCount < ARRAY_SIZE(frames) ? packet->blockCount : ARRAY_SIZE(frames);
+        for (uint32_t i = 0; i < count; ++i)
         {
-            uint16_t addr = (packet->payload[i*4] << 8) | packet->payload[i*4+1];
-            uint16_t value = (packet->payload[i*4+2] << 8) | packet->payload[i*4+3];
-            spi_lms7002m_write(&g_dspi, addr, value);
-            outPacket->payload[i*4] = addr >> 8;
-            outPacket->payload[i*4+1] = addr;
-            outPacket->payload[i*4+2] = value >> 8;
-            outPacket->payload[i*4+3] = value;
+            const uint16_t addr = (packet->payload[i * 4] << 8) | packet->payload[i * 4 + 1];
+            const uint16_t value = (packet->payload[i * 4 + 2] << 8) | packet->payload[i * 4 + 3];
+            frames[i] = (1UL << 31) | ((uint32_t)(addr & 0x7FFF) << 16) | value;
+            outPacket->payload[i * 4] = addr >> 8;
+            outPacket->payload[i * 4 + 1] = addr;
+            outPacket->payload[i * 4 + 2] = value >> 8;
+            outPacket->payload[i * 4 + 3] = value;
         }
+        lms7002m_spi_frames(&g_dspi, frames, NULL, count);
         outPacket->status = 1;
         outPacket->blockCount = packet->blockCount;
         break;
     }
     case 0x22: // LMS7002_RD
     {
-        for (int i=0; i<packet->blockCount && i < sizeof(packet->payload)/sizeof(uint32_t); ++i)
+        uint32_t frames[sizeof(packet->payload) / sizeof(uint32_t)];
+        uint32_t values[ARRAY_SIZE(frames)];
+        const uint32_t count = packet->blockCount < ARRAY_SIZE(frames) ? packet->blockCount : ARRAY_SIZE(frames);
+        for (uint32_t i = 0; i < count; ++i)
         {
-            uint16_t addr = (packet->payload[i*2] << 8) | packet->payload[i*2+1];
-            uint16_t value = 0;
-            spi_lms7002m_read(&g_dspi, addr, &value);
-            outPacket->payload[i*4] = addr >> 8;
-            outPacket->payload[i*4+1] = addr;
-            outPacket->payload[i*4+2] = value >> 8;
-            outPacket->payload[i*4+3] = value;
+            const uint16_t addr = (packet->payload[i * 2] << 8) | packet->payload[i * 2 + 1];
+            frames[i] = (uint32_t)(addr & 0x7FFF) << 16;
+            values[i] = 0;
+        }
+        lms7002m_spi_frames(&g_dspi, frames, values, count);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint16_t addr = frames[i] >> 16;
+            outPacket->payload[i * 4] = addr >> 8;
+            outPacket->payload[i * 4 + 1] = addr;
+            outPacket->payload[i * 4 + 2] = values[i] >> 8;
+            outPacket->payload[i * 4 + 3] = values[i];
         }
         outPacket->status = 1;
         outPacket->blockCount = packet->blockCount;
@@ -620,6 +629,24 @@ static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
     case LIME_M4_EEPROM_RELOAD: {
         struct eeprom_reload_payload response = { .result = lime_Result_Success, .vco_csw_models = 0 };
         response.vco_csw_models = limesdr_micro_load_vco_csw_models();
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_SET_FREQUENCY_SX: {
+        struct sx_frequency_payload request;
+        struct sx_frequency_status_payload response;
+        memcpy(&request, (void *)desc->data, sizeof(request));
+        limesdr_micro_set_frequency_sx(&request, &response);
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_LMS7002M_POLL: {
+        struct lms7002m_poll_payload request;
+        struct lms7002m_poll_status_payload response;
+        memcpy(&request, (void *)desc->data, sizeof(request));
+        limesdr_micro_lms7002m_poll(&request, &response);
         memcpy((void *)desc->data, &response, sizeof(response));
         status = LA9310_SW_CMD_STATUS_DONE;
         break;
