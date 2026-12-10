@@ -11,7 +11,7 @@ OUTPUT_ARCH(arm)
 ENTRY(m4_reset_handler)
 
 STACK_SIZE = 4K;
-HEAP_SIZE = 1K;
+HEAP_SIZE = 2K;
 
 /* Specify the memory areas */
 MEMORY
