@@ -15,6 +15,10 @@
 #include "io.h"
 #include "immap.h"
 
+#ifndef ARRAY_SIZE
+    #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#endif
+
 // clang-format off
 /* Clock rate and Frequency Divider Register settings */
 static const uint16_t usFsl_I2C_Speed_Map[] =
@@ -33,35 +37,51 @@ static const uint16_t usFsl_I2C_Speed_Map[] =
     448,   512,  576,  640,  768,  960,  640,  768,  896,  1024, 1152,  1280, 1536,
     1920,  1280, 1536, 1792, 2048, 2304, 2560, 3072, 3840, 2560, 3072,  3584,
     4096,  4608, 5120, 6144, 7680, 5120, 6144, 7168, 8192, 9216, 10240,
-    12288, 15360
+    12288, LA9310_I2C_MAX_DIVIDER
 };
 // clang-format on
 
 static void prvSet_I2C_Bus_Speed(i2c_regs_t *i2c_regs, uint32_t ulSys_Freq, uint32_t ulI2C_Bus_Freq)
 {
-    uint8_t ucFdr = 0;
-
-    /* The ucFdr can be set to 0 which would reslut in
-     * lowest divider (20) on emulator. The closk is lowered
-     * down on emulator and such low divider is sufficient
-     * for efficient tetsting on emulator.
+    /* Round the required divider up, so the bus never runs faster than
+     * requested, then pick the smallest divider in the map that is not below
+     * it. The map is not sorted, so search all of it; on equal dividers keep
+     * the lowest FDR. If none is large enough, use the largest divider.
      */
-    uint32_t ulDivider;
+    const uint32_t ulDivider = (ulSys_Freq + ulI2C_Bus_Freq - 1) / ulI2C_Bus_Freq;
+    int iBest = -1;
+    uint8_t ucMaxFdr = 0;
 
-    ulDivider = ulSys_Freq / ulI2C_Bus_Freq;
-
-    /* Find the First Divider value freater than or equal to the
-     * required Divider */
-    for (ucFdr = 0; ucFdr < LA9310_I2C_MAX_FDR; ucFdr++)
+    for (uint8_t i = 0; i < ARRAY_SIZE(usFsl_I2C_Speed_Map); i++)
     {
-        if (usFsl_I2C_Speed_Map[ucFdr] >= (uint16_t)ulDivider)
+        if (usFsl_I2C_Speed_Map[i] > usFsl_I2C_Speed_Map[ucMaxFdr])
         {
-            break;
+            ucMaxFdr = i;
+        }
+
+        if (usFsl_I2C_Speed_Map[i] >= ulDivider && (iBest < 0 || usFsl_I2C_Speed_Map[i] < usFsl_I2C_Speed_Map[iBest]))
+        {
+            iBest = i;
         }
     }
 
+    const uint8_t ucFdr = iBest < 0 ? ucMaxFdr : (uint8_t)iBest;
+
     la9310_log_dbg("ucFdr is::::%d" LOG_EOL, ucFdr);
     OUT_8(&i2c_regs->ucI2C_Ibfd, ucFdr); /* Write divider value */
+}
+
+uint32_t ulLa9310_I2C_Get_Bus_Freq(uint32_t ulI2C_Regs_P, uint32_t ulSys_Freq)
+{
+    i2c_regs_t *i2c_regs = (i2c_regs_t *)ulI2C_Regs_P;
+    const uint8_t ucFdr = IN_8(&i2c_regs->ucI2C_Ibfd);
+
+    if (ucFdr >= ARRAY_SIZE(usFsl_I2C_Speed_Map))
+    {
+        return 0;
+    }
+
+    return ulSys_Freq / usFsl_I2C_Speed_Map[ucFdr];
 }
 
 static void prvClear_Status_Flags(i2c_regs_t *i2c_regs, uint8_t ucFlag)

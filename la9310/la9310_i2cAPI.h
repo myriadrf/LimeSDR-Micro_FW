@@ -13,8 +13,11 @@
 #define LA9310_I2C_DEV_OFFSET_LEN_3_BYTE 3
 #define LA9310_I2C_DEV_OFFSET_LEN_4_BYTE 4
 
+// Largest I2C clock divider (FDR), the slowest bus speed is the module clock divided by it
+#define LA9310_I2C_MAX_DIVIDER 15360
+
 #ifndef LA9310_I2C_FREQ
-    #define LA9310_I2C_FREQ 100000
+    #define LA9310_I2C_FREQ 350000
 #endif
 
 #include "la9310_i2c.h"
@@ -40,6 +43,20 @@
 *****************************************************************************/
 
 int iLa9310_I2C_Init(uint32_t ulI2C_Regs_P, uint32_t ulSys_Freq, uint32_t ulI2C_Bus_Freq);
+
+/*****************************************************************************
+* @ulLa9310_I2C_Get_Bus_Freq
+*
+* Actual I2C bus (SCL) frequency, from the divider currently programmed.
+* iLa9310_I2C_Init() rounds the divider up, so it is at most the requested one.
+*
+* ulI2C_Regs_P    - [IN][M] address of I2C Module.
+* ulSys_Freq      - [IN][M] input clock of the I2C module, as passed to init.
+*
+* Return Value -  the bus frequency in Hz
+*
+*****************************************************************************/
+uint32_t ulLa9310_I2C_Get_Bus_Freq(uint32_t ulI2C_Regs_P, uint32_t ulSys_Freq);
 
 /*****************************************************************************
 * @iLa9310_I2C_Disable

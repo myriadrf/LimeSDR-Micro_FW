@@ -297,7 +297,7 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
     {
         outPacket->status = 1;
         memset(outPacket->payload, 0, sizeof(outPacket->payload));
-        outPacket->payload[0] = 1; //firmware version
+        outPacket->payload[0] = 2; //firmware version
         outPacket->payload[1] = 29; // device id
         outPacket->payload[2] = 0; // protocol version
         outPacket->payload[3] = hardware_version; // hardware version
@@ -476,6 +476,24 @@ static void FillGPSStatus(struct gps_status_payload *out)
     out->stats = gps->stats;
 }
 
+static lime_Result SetUARTSpeed(uint32_t baudrate)
+{
+    if (baudrate == LIME_M4_BUS_KEEP)
+        return lime_Result_Success;
+    switch (gps_set_baudrate(baudrate == LIME_M4_BUS_DEFAULT ? 0 : baudrate))
+    {
+    case GPS_BAUDRATE_OK:
+        return lime_Result_Success;
+    case GPS_BAUDRATE_UNSUPPORTED:
+        return lime_Result_InvalidValue;
+    case GPS_BAUDRATE_UNACHIEVABLE:
+        return lime_Result_OutOfRange;
+    case GPS_BAUDRATE_NO_LINK:
+    default:
+        return lime_Result_NotConnected;
+    }
+}
+
 static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
 {
     desc->status = LA9310_SW_CMD_STATUS_IN_PROGRESS;
@@ -602,6 +620,41 @@ static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
     case LIME_M4_EEPROM_RELOAD: {
         struct eeprom_reload_payload response = { .result = lime_Result_Success, .vco_csw_models = 0 };
         response.vco_csw_models = limesdr_micro_load_vco_csw_models();
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_SPI_SPEED: {
+        struct spi_speed_payload request;
+        struct spi_speed_status_payload response;
+        memcpy(&request, (void *)desc->data, sizeof(request));
+        memset(&response, 0, sizeof(response));
+        limesdr_micro_spi_speed(&request, &response);
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_I2C_SPEED: {
+        struct i2c_speed_payload request;
+        struct i2c_speed_status_payload response;
+        memcpy(&request, (void *)desc->data, sizeof(request));
+        memset(&response, 0, sizeof(response));
+        limesdr_micro_i2c_speed(&request, &response);
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_UART_SPEED: {
+        struct uart_speed_payload request;
+        struct uart_speed_status_payload response;
+        memcpy(&request, (void *)desc->data, sizeof(request));
+        memset(&response, 0, sizeof(response));
+        response.result = SetUARTSpeed(request.baudrate);
+        response.baudrate = gps_get_uart_baudrate();
+        response.actual_baudrate = gps_get_uart_actual_baudrate();
+        response.requested_baudrate = gps_get_preferred_baudrate();
+        response.input_hz = gps_get_uart_clock();
+        response.link_state = gps_get_state()->link;
         memcpy((void *)desc->data, &response, sizeof(response));
         status = LA9310_SW_CMD_STATUS_DONE;
         break;

@@ -175,6 +175,10 @@ static int iInitHandler()
 
     // Till Here system is running of PCIe 100 Mhz clock
     vLa9310_do_handshake(s_Dcr);
+#ifdef LMS7002M_CLOCK
+    // The DSPI divider was set for the PCIe clock, which would overclock SPI on the new platform clock.
+    limesdr_micro_set_bus_clocks(g_la9310_current_platform_clk_hz);
+#endif
 
 #if NXP_ERRATUM_A_009410
     vPCIEInterruptInit();

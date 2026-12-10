@@ -21,10 +21,21 @@
 
 #include <string.h>
 
-#define LMS7002M_SPI_SPEED_HZ 4000000
-// LMS7002M SPI is specified up to 50MHz, keep a conservative margin.
-#define LMS7002M_SPI_MAX_SPEED_HZ 40000000
+// LMS7002M SPI is specified up to 50MHz, but with a real 40MHz SCK the readbacks get corrupted on this
+// board (CGEN tuning failed), so stay at 20MHz, which reads back reliably.
+#define LMS7002M_SPI_SPEED_HZ 20000000
+#define LMS7002M_SPI_MAX_SPEED_HZ 50000000 // LMS7002M specification
 _Static_assert(LMS7002M_SPI_SPEED_HZ <= LMS7002M_SPI_MAX_SPEED_HZ, "LMS7002M SPI speed out of spec");
+// The board's I2C devices are specified up to 400kHz: AD5693 DAC (standard/fast mode only), TMP1075 (above 400kHz
+// only in high speed mode, with an Hs master code), MCP23017 (1.7MHz only with a 4.5-5.5V supply). Faster speeds are
+// accepted by LIME_M4_I2C_SPEED for testing only.
+#define I2C_MAX_SPEED_HZ 1000000
+#define I2C_MIN_SPEED_HZ 10000
+
+// Bus settings, changed at runtime by LIME_M4_SPI_SPEED and LIME_M4_I2C_SPEED for testing
+static uint32_t spi_speed_hz = LMS7002M_SPI_SPEED_HZ;
+static uint32_t spi_sample = SPI_SPEED_SAMPLE_CLASSIC;
+static uint32_t i2c_speed_hz = LA9310_I2C_FREQ;
 const uint8_t i2c_expander_addr = 0x20;
 
 la9310_dspi_t g_dspi;
@@ -226,6 +237,100 @@ static void initialize_i2c_expander(uint32_t i2c_handle)
     }
 }
 
+// The bus dividers can only approximate the requested speeds, from below: report the actual ones.
+static void log_bus_speed(const char *bus, uint32_t actual_hz, uint32_t requested_hz)
+{
+    if (actual_hz != requested_hz)
+        log_info("%s speed %lu Hz (requested %lu Hz)" LOG_EOL, bus, actual_hz, requested_hz);
+}
+
+static void i2c_init(uint32_t platform_clock)
+{
+    const uint32_t input_clock = I2C_CLOCK_IN_FROM_PLATFORM(platform_clock);
+    iLa9310_I2C_Init(LA9310_FSL_I2C1, input_clock, i2c_speed_hz);
+    log_bus_speed("I2C", ulLa9310_I2C_Get_Bus_Freq(LA9310_FSL_I2C1, input_clock), i2c_speed_hz);
+}
+
+static void spi_apply_sample(uint32_t sample)
+{
+    const bool modified = sample >= SPI_SPEED_SAMPLE_MODIFIED_0;
+    vDspiSetSamplePoint(&g_dspi, modified, modified ? sample - SPI_SPEED_SAMPLE_MODIFIED_0 : 0);
+}
+
+static void spi_set_clock(uint32_t platform_clock)
+{
+    vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(platform_clock), spi_speed_hz);
+    spi_apply_sample(spi_sample);
+    log_bus_speed("SPI", g_dspi.ulBusClk, spi_speed_hz);
+}
+
+static void spi_init(uint32_t platform_clock)
+{
+    DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(platform_clock), spi_speed_hz);
+    spi_apply_sample(spi_sample);
+    log_bus_speed("SPI", g_dspi.ulBusClk, spi_speed_hz);
+}
+
+static uint32_t resolve_request(uint32_t requested, uint32_t current, uint32_t default_value)
+{
+    if (requested == LIME_M4_BUS_KEEP)
+        return current;
+    if (requested == LIME_M4_BUS_DEFAULT)
+        return default_value;
+    return requested;
+}
+
+void limesdr_micro_spi_speed(const struct spi_speed_payload *request, struct spi_speed_status_payload *status)
+{
+    const uint32_t new_hz = resolve_request(request->hz, spi_speed_hz, LMS7002M_SPI_SPEED_HZ);
+    const uint32_t new_sample = resolve_request(request->sample, spi_sample, SPI_SPEED_SAMPLE_CLASSIC);
+
+    status->result = lime_Result_Success;
+    if (new_hz < 100000 || new_hz > LMS7002M_SPI_MAX_SPEED_HZ)
+        status->result = lime_Result_OutOfRange;
+    else if (new_sample < SPI_SPEED_SAMPLE_CLASSIC || new_sample > SPI_SPEED_SAMPLE_MODIFIED_2)
+        status->result = lime_Result_InvalidValue;
+    else if (new_hz != spi_speed_hz || new_sample != spi_sample)
+    {
+        spi_speed_hz = new_hz;
+        spi_sample = new_sample;
+        spi_set_clock(g_la9310_current_platform_clk_hz);
+        log_info("SPI speed %lu Hz, sample %lu" LOG_EOL, g_dspi.ulBusClk, spi_sample);
+    }
+
+    status->hz = g_dspi.ulBusClk;
+    status->requested_hz = spi_speed_hz;
+    status->input_hz = SPI_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz);
+    status->sample = spi_sample;
+}
+
+void limesdr_micro_i2c_speed(const struct i2c_speed_payload *request, struct i2c_speed_status_payload *status)
+{
+    const uint32_t new_hz = resolve_request(request->hz, i2c_speed_hz, LA9310_I2C_FREQ);
+    const uint32_t input_clock = I2C_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz);
+
+    status->result = lime_Result_Success;
+    // below the slowest speed the divider can make the bus would run faster than requested
+    if (new_hz < I2C_MIN_SPEED_HZ || new_hz > I2C_MAX_SPEED_HZ || (uint64_t)new_hz * LA9310_I2C_MAX_DIVIDER < input_clock)
+        status->result = lime_Result_OutOfRange;
+    else if (new_hz != i2c_speed_hz)
+    {
+        i2c_speed_hz = new_hz;
+        i2c_init(g_la9310_current_platform_clk_hz);
+        log_info("I2C speed %lu Hz" LOG_EOL, ulLa9310_I2C_Get_Bus_Freq(LA9310_FSL_I2C1, input_clock));
+    }
+
+    status->hz = ulLa9310_I2C_Get_Bus_Freq(LA9310_FSL_I2C1, input_clock);
+    status->requested_hz = i2c_speed_hz;
+    status->input_hz = input_clock;
+}
+
+void limesdr_micro_set_bus_clocks(uint32_t platform_clock)
+{
+    spi_set_clock(platform_clock);
+    i2c_init(platform_clock);
+}
+
 // Changes the LMS7002M CGEN frequency, while the LA9310 platform clock is already sourced from it.
 // The DSPI clock is derived from the platform clock, so retuning CGEN also changes the SPI clock,
 // while SPI is being used for the retuning. In the transition the new output divider is applied to the
@@ -233,6 +338,8 @@ static void initialize_i2c_expander(uint32_t i2c_handle)
 // exceeds both the old and the new frequency. If the DSPI divider stays set for a lower old frequency,
 // SPI can be overclocked far beyond the LMS7002M limit and the CGEN tuning readbacks get corrupted.
 // So during the change, configure DSPI for an upper bound of the transient platform clock.
+// A failed CGEN retune takes the platform clock down, so it always runs with the default (known good) SPI
+// settings, even if LIME_M4_SPI_SPEED selected other ones.
 static lime_Result set_platform_clock_from_cgen(uint32_t platform_clock)
 {
     // CGEN VCO range is 1.93-2.94GHz, so x2 margin covers any VCO frequency with the new output divider.
@@ -240,6 +347,7 @@ static lime_Result set_platform_clock_from_cgen(uint32_t platform_clock)
     if (transient_max < g_la9310_current_platform_clk_hz)
         transient_max = g_la9310_current_platform_clk_hz;
     vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(transient_max), LMS7002M_SPI_SPEED_HZ);
+    spi_apply_sample(SPI_SPEED_SAMPLE_CLASSIC);
 
     lime_Result result = lms7002m_set_frequency_cgen(rfsoc, platform_clock);
     // On failure the actual platform clock is unknown, so keep the conservative SPI clock.
@@ -247,7 +355,7 @@ static lime_Result set_platform_clock_from_cgen(uint32_t platform_clock)
         return result;
 
     g_la9310_current_platform_clk_hz = platform_clock;
-    vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(platform_clock), LMS7002M_SPI_SPEED_HZ);
+    spi_set_clock(platform_clock);
     return result;
 }
 
@@ -277,7 +385,7 @@ int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint3
     // UART bus
     gps_set_uart_clock(UART_CLOCK_IN_FROM_PLATFORM(platform_clock));
     // I2C bus
-    iLa9310_I2C_Init(LA9310_FSL_I2C1, I2C_CLOCK_IN_FROM_PLATFORM(platform_clock), LA9310_I2C_FREQ);
+    i2c_init(platform_clock);
 
     // ADC/DAC sample rate
     vDcsInit(LA9310_ADC_MASK, adc_rate_mask, LA9310_DAC_MASK, dac_rate_mask);
@@ -313,12 +421,12 @@ int limesdr_micro_initialize(void)
     {
         // initial DCS_CLK state is known.
         log_info("ColdStart, platform clk %u" LOG_EOL, PRE_BOOT_PLATFORM_CLK_HZ);
-        iLa9310_I2C_Init(LA9310_FSL_I2C1, I2C_CLOCK_IN_FROM_PLATFORM(PRE_BOOT_PLATFORM_CLK_HZ), LA9310_I2C_FREQ);
+        i2c_init(PRE_BOOT_PLATFORM_CLK_HZ);
         initialize_i2c_expander(LA9310_FSL_I2C1);
         initialize_power_regulators(LA9310_FSL_I2C1);
         limesdr_micro_load_vco_csw_models(); // before the first CGEN tuning
 
-        DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(PRE_BOOT_PLATFORM_CLK_HZ), LMS7002M_SPI_SPEED_HZ);
+        spi_init(PRE_BOOT_PLATFORM_CLK_HZ);
 
         // On host reboot, the LA9310 gets reset, and is switched back to PCIe clock.
         // If the board still had power during reboot, LMS7002M retains state from previous session.
@@ -362,11 +470,11 @@ int limesdr_micro_initialize(void)
         g_la9310_current_platform_clk_hz = cgen_freq;
         log_info("Current DCS_CLK:%lu" LOG_EOL, g_la9310_current_platform_clk_hz / 4);
         // the models are needed for the first CGEN tuning, before the I2C bus is set up for the new platform clock
-        iLa9310_I2C_Init(LA9310_FSL_I2C1, I2C_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LA9310_I2C_FREQ);
+        i2c_init(g_la9310_current_platform_clk_hz);
         limesdr_micro_load_vco_csw_models();
 
         // set comms to known speeds
-        DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LMS7002M_SPI_SPEED_HZ);
+        spi_init(g_la9310_current_platform_clk_hz);
 
         // no need to reinitialize power regulators, they are not modified after initial setup, so should be good from previous run
         log_info("Config DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
@@ -381,9 +489,9 @@ int limesdr_micro_initialize(void)
             return -1;
         }
 
-        DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LMS7002M_SPI_SPEED_HZ);
+        spi_init(g_la9310_current_platform_clk_hz);
 
-        iLa9310_I2C_Init(LA9310_FSL_I2C1, I2C_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz), LA9310_I2C_FREQ);
+        i2c_init(g_la9310_current_platform_clk_hz);
         initialize_i2c_expander(LA9310_FSL_I2C1);
         // on warm start, power regulators should already be configured, but just in case reconfigure again to expected values.
         initialize_power_regulators(LA9310_FSL_I2C1);

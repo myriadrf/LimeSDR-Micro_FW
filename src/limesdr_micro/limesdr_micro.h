@@ -29,6 +29,17 @@ int limesdr_micro_initialize(void);
 /// stored block is not valid) get the built-in defaults. Needs the I2C bus initialized.
 /// @return bit per enum lms7002m_vco_csw_model_id, set if the model was loaded from the EEPROM
 uint32_t limesdr_micro_load_vco_csw_models(void);
+struct spi_speed_payload;
+struct spi_speed_status_payload;
+struct i2c_speed_payload;
+struct i2c_speed_status_payload;
+// LIME_M4_SPI_SPEED and LIME_M4_I2C_SPEED: apply the request and report the resulting settings
+void limesdr_micro_spi_speed(const struct spi_speed_payload *request, struct spi_speed_status_payload *status);
+void limesdr_micro_i2c_speed(const struct i2c_speed_payload *request, struct i2c_speed_status_payload *status);
+
+// Sets the SPI and I2C bus dividers for a new LA9310 platform clock.
+void limesdr_micro_set_bus_clocks(uint32_t platform_clock);
+
 /// @param adc_rate_mask, dac_rate_mask Converters that run at half of DCS_CLK, a set bit selects half rate.
 int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint32_t dac_rate_mask);
 

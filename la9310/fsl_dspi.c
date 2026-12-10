@@ -14,19 +14,19 @@
 
 #include <limits.h>
 
+// clang-format off
+static const uint32_t lPbrTbl[ 4 ] = { 2, 3, 5, 7 };
+static const uint32_t lBrTbl[ 16 ] =
+{
+    2,    4,    6,     8,
+    16,   32,   64,    128,
+    256,  512,  1024,  2048,
+    4096, 8192, 16384, 32768
+};
+// clang-format on
+
 int32_t lDspiHzToBaud(uint32_t *lpbr, uint32_t *lbr, uint32_t ulSpeedHz, uint32_t ulBusClk)
 {
-    // clang-format off
-    static const uint32_t lPbrTbl[ 4 ] = { 2, 3, 5, 7 };
-    static const uint32_t lBrTbl[ 16 ] =
-    {
-        2,    4,    6,     8,
-        16,   32,   64,    128,
-        256,  512,  1024,  2048,
-        4096, 8192, 16384, 32768
-    };
-    // clang-format on
-
     int lMinScale = INT_MAX;
     int lScaleNeeded = ulBusClk / ulSpeedHz;
 
@@ -88,7 +88,31 @@ void vDspiClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulspi_input_clk_frequency,
 
     ulBusSetup |= (DSPI_CTAR_PBR(lBesti) | DSPI_CTAR_BR(lBestj));
     out_le32(&xDspiHandle->DspiRegs->ulCtar[0], ulBusSetup);
-    xDspiHandle->ulBusClk = ulSpeed;
+    // DBR is cleared, so SCK = input clock / (PBR * BR)
+    xDspiHandle->ulBusClk = ulBusClk / (lPbrTbl[lBesti] * lBrTbl[lBestj]);
+}
+
+void vDspiSetSamplePoint(la9310_dspi_t *xDspiHandle, bool bModifiedFormat, uint32_t ulSamplePoint)
+{
+    uint32_t ulMcrVal = in_dspile32(&xDspiHandle->DspiRegs->ulMcr);
+    const bool bRunning = !(ulMcrVal & DSPI_MCR_HALT);
+
+    // MTFE and SMPL_PT may only change while the module is halted
+    if (bRunning)
+    {
+        out_le32(&xDspiHandle->DspiRegs->ulMcr, ulMcrVal | DSPI_MCR_HALT);
+    }
+
+    ulMcrVal &= ~(DSPI_MCR_MTFE | DSPI_MCR_SMPL_PT(0x3) | DSPI_MCR_HALT);
+    if (bModifiedFormat)
+    {
+        ulMcrVal |= DSPI_MCR_MTFE | DSPI_MCR_SMPL_PT(ulSamplePoint);
+    }
+    if (!bRunning)
+    {
+        ulMcrVal |= DSPI_MCR_HALT;
+    }
+    out_le32(&xDspiHandle->DspiRegs->ulMcr, ulMcrVal);
 }
 
 static void vWaitFifo(la9310_dspi_t *xDspiHandle)

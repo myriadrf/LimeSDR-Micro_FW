@@ -15,6 +15,7 @@
  */
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "immap.h"
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
@@ -64,7 +65,7 @@ struct DspiReg {
  * regs Point to DSPI register structure for I/O access
  */
 typedef struct LA931xDspiInstance {
-    uint32_t ulBusClk;
+    uint32_t ulBusClk; // actual SCK frequency set by vDspiClkSet(), Hz
     struct DspiReg *DspiRegs;
     uint8_t ucCsMask;
 } la9310_dspi_t;
@@ -106,6 +107,14 @@ int32_t lDspiPop(la9310_dspi_t *pxDspiHandle, uint8_t *pucData, uint32_t ulLen);
  * @return  does not return anything its a void
  */
 void vDspiClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulspi_input_clk_frequency, uint32_t ulSpeed);
+
+/**
+ * @brief Selects when the master samples the received data.
+ * @param[in] xDspiHandle DSPI handler
+ * @param[in] bModifiedFormat false: classic transfer format, true: modified transfer format (MCR[MTFE])
+ * @param[in] ulSamplePoint modified format sample point, MCR[SMPL_PT] 0..2 module clocks
+ */
+void vDspiSetSamplePoint(la9310_dspi_t *xDspiHandle, bool bModifiedFormat, uint32_t ulSamplePoint);
 
 #define DSPI_ENABLE_22MHZ 0
 

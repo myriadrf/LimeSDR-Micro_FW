@@ -22,7 +22,7 @@
  * When this macro is undefind VSPA, RFIC , DCS block will be disabled
  */
     #define UART_BAUDRATE 9600
-    #define LA9310_I2C_FREQ 100000
+    #define LA9310_I2C_FREQ 350000
 
     #define M4_CLOCK_IN_FROM_PLATFORM(plat) ((plat) / 2)
     #define UART_CLOCK_IN_FROM_PLATFORM(plat) ((plat) / 2)

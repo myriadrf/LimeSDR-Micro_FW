@@ -23,6 +23,9 @@
 static const uint32_t candidate_baudrates[] = { 9600, 115200 };
 #define BAUDRATE_LIST_COUNT (sizeof(candidate_baudrates) / sizeof(candidate_baudrates[0]))
 
+// Rates the module can be switched to with PMTK251
+static const uint32_t module_baudrates[] = { 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400, 460800, 921600 };
+
 // The module outputs NMEA once per second, so a window slightly over 1 s catches at least one
 // burst even if the probe is not answered.
 #define DETECT_WINDOW_MS 3500
@@ -68,6 +71,8 @@ static struct {
 static gps_state_t gps;
 static nmea_framer_t framer;
 static uint32_t uart_clock;
+static uint32_t uart_baudrate; // rate the UART is set to, 0 before the first one
+static uint32_t preferred_baudrate; // set with gps_set_baudrate(), detection tries it first, 0 if none
 
 // PMTK285: PPS output mode and pulse width.
 #define PPS_CONFIG_COMMAND 285
@@ -163,13 +168,23 @@ void gps_uart_irq_handler(void)
     uart_irq.polling = true;
 }
 
-static bool is_baudrate_achievable(uint32_t baudrate)
+// The rate the UART divider makes of the requested one, 0 if it can't
+static uint32_t actual_baudrate(uint32_t baudrate)
 {
+    if (baudrate == 0)
+        return 0;
     // Same rounding as vSerialInit()
     const uint32_t divisor = (uart_clock + 8 * baudrate) / (16 * baudrate);
     if (divisor == 0 || divisor > 0xFFFF)
+        return 0;
+    return uart_clock / (16 * divisor);
+}
+
+static bool is_baudrate_achievable(uint32_t baudrate)
+{
+    const uint32_t actual = actual_baudrate(baudrate);
+    if (actual == 0)
         return false;
-    const uint32_t actual = uart_clock / (16 * divisor);
     const uint32_t error = actual > baudrate ? actual - baudrate : baudrate - actual;
     return error * 1000 / baudrate <= BAUDRATE_MAX_ERROR_PERMILLE;
 }
@@ -179,6 +194,7 @@ static void uart_set_baudrate(uint32_t baudrate)
     // The ISR must not run while the divisor latch is selected, RBR is not accessible then.
     NVIC_DisableIRQ(IRQ_UART);
     vSerialInit(GPS_UART, baudrate, uart_clock);
+    uart_baudrate = baudrate;
     OUT_8(&GPS_UART->ier, SERIAL_IER_ERBFI);
     rx.tail = rx.head; // drop data received at the previous rate
     nmea_framer_reset(&framer);
@@ -198,21 +214,38 @@ static void uart_write_sentence(const char *body, size_t length)
     vSerialWriteBlocking(GPS_UART, trailer, sizeof(trailer));
 }
 
+// The preferred rate, if any, comes before the usual ones
+static uint32_t candidate_count(void)
+{
+    return BAUDRATE_LIST_COUNT + (preferred_baudrate ? 1 : 0);
+}
+
+static uint32_t candidate_baudrate(uint32_t index)
+{
+    if (preferred_baudrate)
+    {
+        if (index == 0)
+            return preferred_baudrate;
+        --index;
+    }
+    return candidate_baudrates[index];
+}
+
 static void baudrate_start_candidate(void)
 {
     // Skip rates the current UART clock can't generate accurately.
-    while (baudrate_detection.candidate_index < BAUDRATE_LIST_COUNT &&
-           !is_baudrate_achievable(candidate_baudrates[baudrate_detection.candidate_index]))
+    while (baudrate_detection.candidate_index < candidate_count() &&
+           !is_baudrate_achievable(candidate_baudrate(baudrate_detection.candidate_index)))
         ++baudrate_detection.candidate_index;
 
-    if (baudrate_detection.candidate_index >= BAUDRATE_LIST_COUNT)
+    if (baudrate_detection.candidate_index >= candidate_count())
     {
         log_err("GPS_LINK_FAIL: no valid NMEA data at any baud rate." LOG_EOL);
         gps.link = GPS_LINK_FAIL;
         return;
     }
 
-    const uint32_t baudrate = candidate_baudrates[baudrate_detection.candidate_index];
+    const uint32_t baudrate = candidate_baudrate(baudrate_detection.candidate_index);
     log_dbg("GPS: trying %lu baud" LOG_EOL, baudrate);
     uart_set_baudrate(baudrate);
 
@@ -261,7 +294,7 @@ static void baudrate_detection_check(void)
     if (baudrate_detection.detect_sentences >= 2)
     {
         gps.link = GPS_LINK_RUNNING;
-        gps.baudrate = candidate_baudrates[baudrate_detection.candidate_index];
+        gps.baudrate = candidate_baudrate(baudrate_detection.candidate_index);
         baudrate_detection.last_sentence_tick = phytime_now();
         baudrate_detection.errors_since_sentence = 0;
         log_info("GPS: detected %lu baud" LOG_EOL, gps.baudrate);
@@ -551,4 +584,68 @@ bool gps_send_sentence(const char *body)
 const gps_state_t *gps_get_state(void)
 {
     return &gps;
+}
+
+gps_baudrate_result_t gps_set_baudrate(uint32_t baudrate)
+{
+    if (baudrate == 0)
+    {
+        // back to the module's default rate
+        if (gps.link == GPS_LINK_RUNNING)
+            uart_write_sentence("PMTK251,0", strlen("PMTK251,0"));
+        else if (preferred_baudrate == 0)
+            return GPS_BAUDRATE_OK;
+        preferred_baudrate = 0;
+        log_info("GPS: back to the default baud rate" LOG_EOL);
+        baudrate_start_detection();
+        return GPS_BAUDRATE_OK;
+    }
+
+    bool supported = false;
+    for (size_t i = 0; i < sizeof(module_baudrates) / sizeof(module_baudrates[0]); ++i)
+        supported |= module_baudrates[i] == baudrate;
+    if (!supported)
+        return GPS_BAUDRATE_UNSUPPORTED;
+    if (!is_baudrate_achievable(baudrate))
+        return GPS_BAUDRATE_UNACHIEVABLE;
+    if (gps.link != GPS_LINK_RUNNING)
+        return GPS_BAUDRATE_NO_LINK;
+
+    char sentence[16] = "PMTK251,";
+    // decimal digits of the rate
+    char digits[8];
+    size_t count = 0;
+    for (uint32_t value = baudrate; value > 0; value /= 10)
+        digits[count++] = (char)('0' + value % 10);
+    size_t length = strlen(sentence);
+    while (count > 0)
+        sentence[length++] = digits[--count];
+    sentence[length] = '\0';
+
+    // vSerialInit() of the detection waits until the sentence has left the UART
+    uart_write_sentence(sentence, length);
+    preferred_baudrate = baudrate;
+    log_info("GPS: switching to %lu baud" LOG_EOL, baudrate);
+    baudrate_start_detection();
+    return GPS_BAUDRATE_OK;
+}
+
+uint32_t gps_get_uart_baudrate(void)
+{
+    return uart_baudrate;
+}
+
+uint32_t gps_get_uart_actual_baudrate(void)
+{
+    return actual_baudrate(uart_baudrate);
+}
+
+uint32_t gps_get_preferred_baudrate(void)
+{
+    return preferred_baudrate;
+}
+
+uint32_t gps_get_uart_clock(void)
+{
+    return uart_clock;
 }

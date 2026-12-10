@@ -52,8 +52,8 @@ void vLa9310_do_handshake(struct ccsr_dcr *pxDcr)
     dmb();
     log_info("done" LOG_EOL);
 
-    // Clock changed from 100 Mhz to DCS_CLK after handshake
-    g_la9310_current_platform_clk_hz = LA9310_DCS_CLK_HZ;
+    // Clock changed from 100 Mhz to DCS_CLK after handshake, platform clock is DCS_CLK * 4
+    g_la9310_current_platform_clk_hz = PLATFORM_CLOCK_HZ;
     vBoardFinalInit();
 }
 

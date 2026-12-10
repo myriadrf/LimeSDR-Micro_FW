@@ -35,7 +35,7 @@ bool la9310_clk_src_pcie(void)
     {
         // The actual frequency is not known at this point.
         // Previous firmware run might have left any value.
-        g_la9310_current_platform_clk_hz = LA9310_DCS_CLK_HZ;
+        g_la9310_current_platform_clk_hz = PLATFORM_CLOCK_HZ;
     }
     return !already_on_dcs_clk;
 }
