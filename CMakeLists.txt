@@ -1,7 +1,7 @@
 CMAKE_MINIMUM_REQUIRED (VERSION 3.18)
 
 project("limesdr-micro-la9310-freertos"
-    VERSION 1.1.0
+    VERSION 1.2.0
     LANGUAGES C ASM)
 
 # Default to Release build

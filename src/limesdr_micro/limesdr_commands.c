@@ -20,6 +20,7 @@
 #include "limesuiteng/embedded/lms7002m/lms7002m.h"
 #include "lms7002m/spi.h"
 #include "limesdr_micro.h"
+#include "mclk1.h"
 #include "m4_commands.h"
 
 #include "eeprom.h"
@@ -313,17 +314,26 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
     {
         uint32_t frames[sizeof(packet->payload) / sizeof(uint32_t)];
         const uint32_t count = packet->blockCount < ARRAY_SIZE(frames) ? packet->blockCount : ARRAY_SIZE(frames);
+        uint32_t frameCount = 0;
         for (uint32_t i = 0; i < count; ++i)
         {
             const uint16_t addr = (packet->payload[i * 4] << 8) | packet->payload[i * 4 + 1];
-            const uint16_t value = (packet->payload[i * 4 + 2] << 8) | packet->payload[i * 4 + 3];
-            frames[i] = (1UL << 31) | ((uint32_t)(addr & 0x7FFF) << 16) | value;
+            const uint16_t requested = (packet->payload[i * 4 + 2] << 8) | packet->payload[i * 4 + 3];
+            // The host must not stop MCLK1, the LA9310 runs from it. The host sends addr with the write bit (15) set.
+            // The response carries the value that was written, or the requested one if the write was dropped.
+            uint16_t value = requested;
+            if (mclk1_filter_host_write(addr & 0x7FFF, &value))
+                frames[frameCount++] = (1UL << 31) | ((uint32_t)(addr & 0x7FFF) << 16) | value;
+            else
+                log_dbg("LMS7002M 0x%04x: host write 0x%04x dropped" LOG_EOL, addr & 0x7FFF, requested);
+            if (value != requested)
+                log_dbg("LMS7002M 0x%04x: host 0x%04x, written 0x%04x" LOG_EOL, addr & 0x7FFF, requested, value);
             outPacket->payload[i * 4] = addr >> 8;
             outPacket->payload[i * 4 + 1] = addr;
             outPacket->payload[i * 4 + 2] = value >> 8;
             outPacket->payload[i * 4 + 3] = value;
         }
-        lms7002m_spi_frames(&g_dspi, frames, NULL, count);
+        lms7002m_spi_frames(&g_dspi, frames, NULL, frameCount);
         outPacket->status = 1;
         outPacket->blockCount = packet->blockCount;
         break;
@@ -409,19 +419,35 @@ static lime_Result ConfigureReferenceClock(uint32_t clk_hz, bool external)
     bool isExtClkUsed = IsExternalRefClkUsed();
 
     uint32_t currentCGEN_Hz = lms7002m_get_frequency_cgen(rfsoc);
-    lime_Result status = lime_Result_Error;
+    uint32_t pretuneCGEN_Hz;
     if (clk_hz < currentRefClk)
     {
-        // preconfigure CGEN to a higher frequency, so that when ref clock source switches CGEN would not fall below supported frequency
+        // preconfigure CGEN to a higher frequency, so that when ref clock source switches CGEN would not fall below supported frequency.
+        // CGEN makes MCLK1, which clocks the LA9310, so it must not go above the highest frequency the LA9310 runs at.
         uint32_t upscaleRatio = (currentRefClk / clk_hz) + ((currentRefClk % clk_hz) != 0);
-        status = lms7002m_set_frequency_cgen(rfsoc, currentCGEN_Hz * upscaleRatio);
+        pretuneCGEN_Hz = currentCGEN_Hz * upscaleRatio;
+        if (pretuneCGEN_Hz > MCLK1_CGEN_HZ(LA9310_DCS_CLK_MAX_HZ))
+            pretuneCGEN_Hz = MCLK1_CGEN_HZ(LA9310_DCS_CLK_MAX_HZ);
+        if (pretuneCGEN_Hz < currentCGEN_Hz)
+            pretuneCGEN_Hz = currentCGEN_Hz;
     }
     else
     {
         // preconfigure CGEN to a lower frequency, so that when ref clock source switches CGEN would not fall above supported frequency
         uint32_t downscaleRatio = (clk_hz / currentRefClk) + ((clk_hz % currentRefClk) != 0);
-        status = lms7002m_set_frequency_cgen(rfsoc, currentCGEN_Hz / downscaleRatio);
+        pretuneCGEN_Hz = currentCGEN_Hz / downscaleRatio;
     }
+
+    // The platform clock follows CGEN, and so do the SPI and I2C clocks (the clock source switch is on I2C).
+    // Configure the buses for the highest platform clock in the sequence, with x2 for the CGEN tuning transients
+    // (see mclk1_configure()).
+    const uint32_t cgenMax_Hz = pretuneCGEN_Hz > currentCGEN_Hz ? pretuneCGEN_Hz : currentCGEN_Hz;
+    uint32_t platformMax_Hz = PLATFORM_CLOCK_FROM_DCS(MCLK1_FROM_CGEN_HZ(2 * cgenMax_Hz));
+    if (platformMax_Hz < g_la9310_current_platform_clk_hz)
+        platformMax_Hz = g_la9310_current_platform_clk_hz;
+    limesdr_micro_set_transient_bus_clocks(platformMax_Hz);
+
+    lime_Result status = lms7002m_set_frequency_cgen(rfsoc, pretuneCGEN_Hz);
 
     // flip clock source switch
     UseExternalReferenceClock(external);
@@ -436,8 +462,11 @@ static lime_Result ConfigureReferenceClock(uint32_t clk_hz, bool external)
         // revert back to original settings
         UseExternalReferenceClock(isExtClkUsed);
         lms7002m_set_reference_clock(rfsoc, currentRefClk);
-        lms7002m_set_frequency_cgen(rfsoc, currentCGEN_Hz);
+        if (lms7002m_set_frequency_cgen(rfsoc, currentCGEN_Hz) != lime_Result_Success)
+            return status; // the platform clock is unknown, keep the conservative bus clocks
     }
+    // CGEN is back at currentCGEN_Hz, the platform clock did not change
+    limesdr_micro_set_bus_clocks(g_la9310_current_platform_clk_hz);
     return status;
 }
 

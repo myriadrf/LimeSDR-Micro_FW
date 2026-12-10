@@ -54,6 +54,10 @@ int32_t lms7002m_spi_frames(struct LA931xDspiInstance *dspi, const uint32_t *mos
 
 // Sets the SPI and I2C bus dividers for a new LA9310 platform clock.
 void limesdr_micro_set_bus_clocks(uint32_t platform_clock);
+/// Sets the SPI bus to the default (known good) settings and the I2C bus for the highest platform clock that a CGEN
+/// change can reach, so that neither is overclocked while the platform clock moves. Call
+/// limesdr_micro_set_bus_clocks() once the platform clock is known again.
+void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max);
 
 /// @param adc_rate_mask, dac_rate_mask Converters that run at half of DCS_CLK, a set bit selects half rate.
 int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint32_t dac_rate_mask);

@@ -12,6 +12,7 @@
 #include "phytimer.h"
 #include "la9310_host_if.h"
 #include "limesdr_micro.h"
+#include "mclk1.h"
 #include "m4_commands.h"
 #include "eeprom.h"
 #include "profiling.h"
@@ -434,31 +435,80 @@ void limesdr_micro_set_bus_clocks(uint32_t platform_clock)
     i2c_init(platform_clock);
 }
 
-// Changes the LMS7002M CGEN frequency, while the LA9310 platform clock is already sourced from it.
-// The DSPI clock is derived from the platform clock, so retuning CGEN also changes the SPI clock,
-// while SPI is being used for the retuning. In the transition the new output divider is applied to the
-// old VCO frequency, and VCO tuning sweeps CSW across the VCO range, so the platform clock transiently
-// exceeds both the old and the new frequency. If the DSPI divider stays set for a lower old frequency,
-// SPI can be overclocked far beyond the LMS7002M limit and the CGEN tuning readbacks get corrupted.
-// So during the change, configure DSPI for an upper bound of the transient platform clock.
-// A failed CGEN retune takes the platform clock down, so it always runs with the default (known good) SPI
-// settings, even if LIME_M4_SPI_SPEED selected other ones.
-static lime_Result set_platform_clock_from_cgen(uint32_t platform_clock)
+void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max)
 {
-    // CGEN VCO range is 1.93-2.94GHz, so x2 margin covers any VCO frequency with the new output divider.
-    uint32_t transient_max = 2 * platform_clock;
-    if (transient_max < g_la9310_current_platform_clk_hz)
-        transient_max = g_la9310_current_platform_clk_hz;
-    vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(transient_max), LMS7002M_SPI_SPEED_HZ);
+    vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(platform_clock_max), LMS7002M_SPI_SPEED_HZ);
     spi_apply_sample(SPI_SPEED_SAMPLE_CLASSIC);
+    i2c_init(platform_clock_max);
+}
 
-    lime_Result result = lms7002m_set_frequency_cgen(rfsoc, platform_clock);
-    // On failure the actual platform clock is unknown, so keep the conservative SPI clock.
+// Routes MCLK1 (= DCS_CLK) as mclk1.h describes, at dcs_clk_hz, from whatever routing the LMS7002M has now:
+// the previous firmware run can have left another one (older firmware used RxTSPCLKA with CGEN = 4 * DCS_CLK).
+//
+// While the LA9310 platform runs from MCLK1, MCLK1 must neither stop nor overshoot:
+// - ADC1 and DAC1 are both powered while the muxes change, so the old and the new source both run.
+// - Every MCLK1 source is CGEN or CGEN divided down, so CGEN is tuned to its final frequency first, while the
+//   old routing is still in place. After that the mux changes can't take MCLK1 above its final frequency.
+//   On the old routing MCLK1 can drop below it meanwhile, which is harmless.
+// - The DSPI clock is derived from the platform clock, so changing CGEN also changes the SPI clock while SPI is used
+//   for the change. While CGEN is tuned, the new output divider is applied to the old VCO frequency and VCO tuning
+//   sweeps CSW across the VCO range, so the clock transiently exceeds both the old and the new frequency. If the DSPI
+//   divider stayed set for a lower old frequency, SPI could be overclocked beyond the LMS7002M limit and the CGEN
+//   tuning readbacks would get corrupted. So during the change, the buses are configured for an upper bound of the
+//   platform clock, with the default (known good) SPI settings, even if LIME_M4_SPI_SPEED selected other ones.
+//
+// @param platform_on_mclk1 false while the platform still runs from the PCIe clock, before the clock switch.
+static lime_Result mclk1_configure(uint32_t dcs_clk_hz, bool platform_on_mclk1)
+{
+    const uint32_t cgen_hz = MCLK1_CGEN_HZ(dcs_clk_hz);
+
+    // Power the AFE, ADC1 and DAC1 and their channel A paths, keeping the other fields of these registers.
+    const uint16_t afe = lms7002m_spi_read(rfsoc, LMS7002M_PD_AFE.address);
+    const uint16_t afe_pd = (1 << LMS7002M_PD_AFE.lsb) | (1 << LMS7002M_PD_RX_AFE1.lsb) | (1 << LMS7002M_PD_TX_AFE1.lsb);
+    lms7002m_spi_write(rfsoc, LMS7002M_PD_AFE.address, (afe & ~afe_pd) | (1 << LMS7002M_EN_G_AFE.lsb));
+    const uint16_t trx_en = lms7002m_spi_read(rfsoc, LMS7002M_TXEN_A.address);
+    lms7002m_spi_write(rfsoc, LMS7002M_TXEN_A.address, trx_en | (1 << LMS7002M_RXEN_A.lsb) | (1 << LMS7002M_TXEN_A.lsb));
+
+    if (platform_on_mclk1)
+    {
+        // CGEN VCO range is 1.93-2.94GHz, so x2 margin covers any VCO frequency with the new output divider,
+        // and MCLK1 <= CGEN with any routing.
+        uint32_t transient_max = PLATFORM_CLOCK_FROM_DCS(MCLK1_FROM_CGEN_HZ(2 * cgen_hz));
+        if (transient_max < g_la9310_current_platform_clk_hz)
+            transient_max = g_la9310_current_platform_clk_hz;
+        limesdr_micro_set_transient_bus_clocks(transient_max);
+    }
+
+    lime_Result result = lms7002m_set_frequency_cgen(rfsoc, cgen_hz);
+    // On failure the actual platform clock is unknown, so keep the conservative bus clocks.
     if (result != lime_Result_Success)
+    {
+        log_err("CGEN %lu fail" LOG_EOL, cgen_hz);
         return result;
+    }
 
-    g_la9310_current_platform_clk_hz = platform_clock;
-    spi_set_clock(platform_clock);
+    // CGEN = MCLK1, so from here on every source is at or below the final MCLK1 frequency.
+    // The source is switched first: coming from the older RxTSPCLKA routing (FCLKH to ADC, FCLKL = FCLKH / 4),
+    // TxTSPCLKA = FCLKL = RxTSPCLKA, so MCLK1 doesn't change, and then FCLKH to the DAC takes it to CGEN.
+    lms7002m_spi_modify_csr(rfsoc, LMS7002M_MCLK1SRC, MCLK1_SRC);
+    lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, MCLK1_CLKH_OV_CLKL_CGEN_SWITCH);
+    lms7002m_spi_modify_csr(rfsoc, LMS7002M_EN_ADCCLKH_CLKGN, MCLK1_EN_ADCCLKH_CLKGN);
+    // FCLKL now goes to the ADC only, off the MCLK1 route: raise it for a faster RxTSP clock
+    lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, MCLK1_CLKH_OV_CLKL_CGEN);
+
+    // Restore the other fields; the AFE, ADC1, DAC1 and the TSP that MCLK1 comes from stay powered.
+    uint16_t restore = afe;
+    mclk1_filter_host_write(LMS7002M_PD_AFE.address, &restore);
+    lms7002m_spi_write(rfsoc, LMS7002M_PD_AFE.address, restore);
+    restore = trx_en;
+    mclk1_filter_host_write(LMS7002M_TXEN_A.address, &restore);
+    lms7002m_spi_write(rfsoc, LMS7002M_TXEN_A.address, restore);
+
+    if (platform_on_mclk1)
+    {
+        g_la9310_current_platform_clk_hz = PLATFORM_CLOCK_FROM_DCS(dcs_clk_hz);
+        limesdr_micro_set_bus_clocks(g_la9310_current_platform_clk_hz);
+    }
     return result;
 }
 
@@ -471,24 +521,22 @@ int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint3
     // Going lower is possible, but appears to start to introduce digital noise in AXIQ data.
     // The ADC spec minimum is 20Msps, that would represent 40MHz DCS_CLK.
     // Practically ADC seems to work fine down to 7.5Msps, going below that starts to increasingly distort ADC samples.
-    if (dcs_clk_hz < 15e6)
+    if (dcs_clk_hz < 15e6 || dcs_clk_hz > LA9310_DCS_CLK_MAX_HZ)
         return lime_Result_OutOfRange;
     log_info("Set DCS_CLK %lu" LOG_EOL, dcs_clk_hz);
 
     // Let pending UART TX finish at the current baud rate before the clock changes
     vSerialWaitTxEmpty((void *)UART_BASEADDR, UART_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz));
 
-    const uint32_t platform_clock = dcs_clk_hz * 4;
-    // DCS_CLK=MCLK1, MCLK1 output is CGEN/4, LA9310 platform clock is DCS_CLK*4
-    lime_Result result = set_platform_clock_from_cgen(platform_clock);
+    // also sets the SPI and I2C buses for the new platform clock
+    lime_Result result = mclk1_configure(dcs_clk_hz, true);
     if (result != lime_Result_Success)
         return result;
+    const uint32_t platform_clock = PLATFORM_CLOCK_FROM_DCS(dcs_clk_hz);
     ppsdo_set_clock_frequency(&ppsdo, PHYTIMER_CLOCK_IN_FROM_PLATFORM(platform_clock));
 
     // UART bus
     gps_set_uart_clock(UART_CLOCK_IN_FROM_PLATFORM(platform_clock));
-    // I2C bus
-    i2c_init(platform_clock);
 
     // ADC/DAC sample rate
     vDcsInit(LA9310_ADC_MASK, adc_rate_mask, LA9310_DAC_MASK, dac_rate_mask);
@@ -544,10 +592,8 @@ int limesdr_micro_initialize(void)
         UseExternalReferenceClock(false);
 #endif
         log_info("Config MCLK1/DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
-        lms7002m_spi_modify_csr(rfsoc, LMS7002M_EN_ADCCLKH_CLKGN, 0x0); // FCLKH to ADC
-        lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, 0x2); // divide clock by 4
-        lms7002m_spi_modify_csr(rfsoc, LMS7002M_MCLK1SRC, 0x3); // switch MCLK1 clock source to RxTSPCLKA
-        lime_Result result = lms7002m_set_frequency_cgen(rfsoc, 4 * LA9310_DCS_CLK_HZ);
+        // the platform switches from the PCIe clock to MCLK1 in the host handshake, main.c sets the buses then
+        lime_Result result = mclk1_configure(LA9310_DCS_CLK_HZ, false);
         if (result != lime_Result_Success)
         {
             log_err("MCLK1 fail" LOG_EOL);
@@ -569,8 +615,8 @@ int limesdr_micro_initialize(void)
         UseExternalReferenceClock(false);
 #endif
 
-        const uint32_t cgen_freq = lms7002m_get_frequency_cgen(rfsoc); // CGEN freq is same as LA9310 platform
-        g_la9310_current_platform_clk_hz = cgen_freq;
+        // The previous run may have used another MCLK1 routing, so calculate MCLK1 from the actual one
+        g_la9310_current_platform_clk_hz = PLATFORM_CLOCK_FROM_DCS(mclk1_get_frequency(rfsoc));
         log_info("Current DCS_CLK:%lu" LOG_EOL, g_la9310_current_platform_clk_hz / 4);
         // the models are needed for the first CGEN tuning, before the I2C bus is set up for the new platform clock
         i2c_init(g_la9310_current_platform_clk_hz);
@@ -580,21 +626,15 @@ int limesdr_micro_initialize(void)
         spi_init(g_la9310_current_platform_clk_hz);
 
         // no need to reinitialize power regulators, they are not modified after initial setup, so should be good from previous run
-        log_info("Config DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
-        lms7002m_spi_modify_csr(rfsoc, LMS7002M_EN_ADCCLKH_CLKGN, 0x0); // FCLKH to ADC
-        lms7002m_spi_modify_csr(rfsoc, LMS7002M_CLKH_OV_CLKL_CGEN, 0x2); // divide clock by 4
-        lms7002m_spi_modify_csr(rfsoc, LMS7002M_MCLK1SRC, 0x3); // switch MCLK1 clock source to RxTSPCLKA
-        // platform clock is already running from CGEN
-        lime_Result result = set_platform_clock_from_cgen(4 * LA9310_DCS_CLK_HZ);
+        log_info("Config MCLK1/DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
+        // platform clock is already running from MCLK1; this also sets the SPI and I2C buses for the new clock
+        lime_Result result = mclk1_configure(LA9310_DCS_CLK_HZ, true);
         if (result != lime_Result_Success)
         {
             log_err("MCLK1 fail" LOG_EOL);
             return -1;
         }
 
-        spi_init(g_la9310_current_platform_clk_hz);
-
-        i2c_init(g_la9310_current_platform_clk_hz);
         initialize_i2c_expander(LA9310_FSL_I2C1);
         // on warm start, power regulators should already be configured, but just in case reconfigure again to expected values.
         initialize_power_regulators(LA9310_FSL_I2C1);
@@ -605,7 +645,6 @@ int limesdr_micro_initialize(void)
 
     // clang-format off
     const uint16_t defaults[] = {
-    // { 0x0082, 0x803E }, // Power down AFE ADCs/DACs
         0x0020, 0xFFFD,
         0x00A6, 0x000F,
         0x010A, 0xD54C,
@@ -619,11 +658,21 @@ int limesdr_micro_initialize(void)
         0x0118, 0x418C,
         0x0119, 0xD28C,
         0x0120, 0x29DC,
+        0x0082, 0x000B, // Power down AFE channel B, reduce DAC current, ADC1 and DAC1 stay enabled for MCLK1 (mclk1.h)
+        // The TSPs are not used, the LA9310 has its own converters. Disabling them keeps their clocks, and so MCLK1, running.
+        0x0020, 0xFFFF, // MAC to both channels
+        0x0200, 0x0080, // Disable TxTSP
+        0x0400, 0x0080, // Disable RxTSP
+        0x0020, 0xFFFD, // MAC to channel A
     };
     // clang-format on
 
     for (int i = 0; i < sizeof(defaults) / 4; ++i)
-        lms7002m_spi_write(rfsoc, defaults[i * 2], defaults[i * 2 + 1]);
+    {
+        uint16_t value = defaults[i * 2 + 1];
+        if (mclk1_filter_host_write(defaults[i * 2], &value))
+            lms7002m_spi_write(rfsoc, defaults[i * 2], value);
+    }
 
     const uint16_t xo_dac = ReadXODAC_EEPROM();
     SetXODAC(xo_dac);
