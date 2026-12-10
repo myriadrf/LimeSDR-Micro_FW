@@ -339,37 +339,62 @@ static int16_t csw_from_target(const struct lms7002m_vco_csw_model* model, int32
 // codes are uneven. Falls back to the closest code if the window holds no codes.
 static int16_t csw_window_median(const struct lms7002m_vco_csw_model* model, int32_t target, int32_t half_window)
 {
-    int count = 0;
-    for (int csw = 0; csw < 256; ++csw)
+    // effective capacitance of a code is the sum of its low and high nibble parts
+    int32_t low[16];
+    int32_t high[16];
+    for (uint8_t n = 0; n < 16; ++n)
     {
-        const int32_t e = lms7002m_vco_csw_effective(model, (uint8_t)csw);
-        count += e >= target - half_window && e <= target + half_window;
+        low[n] = lms7002m_vco_csw_effective(model, n);
+        high[n] = lms7002m_vco_csw_effective(model, (uint8_t)(n << 4));
+    }
+    int32_t low_min = low[0];
+    int32_t low_max = low[0];
+    for (uint8_t n = 1; n < 16; ++n)
+    {
+        low_min = low[n] < low_min ? low[n] : low_min;
+        low_max = low[n] > low_max ? low[n] : low_max;
+    }
+
+    // codes in the window, in ascending order; high nibbles whose 16 codes are all outside of it are skipped
+    const int32_t window_low = target - half_window;
+    const int32_t window_high = target + half_window;
+    uint8_t codes[256];
+    int count = 0;
+    for (uint8_t h = 0; h < 16; ++h)
+    {
+        if (high[h] + low_max < window_low || high[h] + low_min > window_high)
+            continue;
+        for (uint8_t l = 0; l < 16; ++l)
+        {
+            const int32_t e = high[h] + low[l];
+            if (e >= window_low && e <= window_high)
+                codes[count++] = (uint8_t)(h << 4 | l);
+        }
     }
     if (count == 0)
         return csw_from_target(model, target);
 
     // with even count, the two middle codes are candidates, take the one closer to target
-    int16_t middle[2] = { -1, -1 };
-    int index = 0;
-    for (int csw = 0; csw < 256 && middle[1] < 0; ++csw)
-    {
-        const int32_t e = lms7002m_vco_csw_effective(model, (uint8_t)csw);
-        if (e < target - half_window || e > target + half_window)
-            continue;
-        if (index == (count - 1) / 2)
-            middle[0] = csw;
-        if (index == count / 2)
-            middle[1] = csw;
-        ++index;
-    }
-    const int32_t d0 = lms7002m_vco_csw_effective(model, (uint8_t)middle[0]) - target;
-    const int32_t d1 = lms7002m_vco_csw_effective(model, (uint8_t)middle[1]) - target;
-    return (d1 < 0 ? -d1 : d1) < (d0 < 0 ? -d0 : d0) ? middle[1] : middle[0];
+    const uint8_t middle0 = codes[(count - 1) / 2];
+    const uint8_t middle1 = codes[count / 2];
+    const int32_t d0 = low[middle0 & 15] + high[middle0 >> 4] - target;
+    const int32_t d1 = low[middle1 & 15] + high[middle1 >> 4] - target;
+    return (d1 < 0 ? -d1 : d1) < (d0 < 0 ? -d0 : d0) ? middle1 : middle0;
 }
 
-// comparator settling after PLL dividers and CSW change written in the same transaction
+// Comparator settling. The comparators show the previous state for 10..30 us after a change and can toggle between
+// two states before they settle. Measured on SX (LimeSDR-Micro, M4 polling at ~3 us): after a PLL divider change with
+// the locked CSW written in the same transaction settled within 55 us (301 LO jumps), after a CSW change at a fixed
+// frequency within 58 us (VCOM at 5.46 GHz, single locking code), 44 us elsewhere. SPDUP_VCO does not shorten it.
+// CSW search measurement: settling time before each comparator read
+#define CSW_MEASURE_SETTLE_US 80
+// Lock confirmation of the CSW written together with the PLL dividers: comparator read after the settling time, then a
+// second read after the confirmation time, both must show lock (catches a reading in the middle of toggling).
+#define SX_SETTLE_US 80
+#define SX_CONFIRM_US 20
+// CGEN was not measured, keeps the earlier times
 #define CGEN_SETTLE_US 100
-#define SX_SETTLE_US 100
+#define CGEN_CONFIRM_US 100
 
 #define CSW_UNKNOWN 0xF
 #define CSW_NONE -1
@@ -398,7 +423,7 @@ static uint8_t csw_measure(csw_search_t* s, int16_t csw)
     const uint16_t mask = ((1 << (field->msb - field->lsb + 1)) - 1) << field->lsb;
     s->reg_csw = (s->reg_csw & ~mask) | ((csw << field->lsb) & mask);
     lms7002m_spi_write(s->self, field->address, s->reg_csw);
-    lms7002m_sleep(50);
+    lms7002m_sleep(CSW_MEASURE_SETTLE_US);
     cmphl = lms7002m_spi_read_bits(s->self, s->cmp_address, 13, 12);
     ++s->measurements;
 
@@ -634,6 +659,7 @@ static lime_Result verify_written_csw(struct lms7002m_context* self,
     uint16_t cmp_address,
     uint8_t lock_width,
     uint16_t settle_us,
+    uint16_t confirm_us,
     int16_t written_csw,
     uint8_t* final_csw)
 {
@@ -643,7 +669,7 @@ static lime_Result verify_written_csw(struct lms7002m_context* self,
     uint8_t cmphl = lms7002m_spi_read_bits(self, cmp_address, 13, 12);
     if (cmphl == CMP_LOCKED)
     {
-        lms7002m_sleep(settle_us);
+        lms7002m_sleep(confirm_us);
         cmphl = lms7002m_spi_read_bits(self, cmp_address, 13, 12);
     }
     if (cmphl == CMP_LOCKED)
@@ -695,6 +721,7 @@ lime_Result lms7002m_tune_sx_vco_with_model(
             LMS7002M_VCO_CMPHO.address,
             model->lock_width,
             SX_SETTLE_US,
+            SX_CONFIRM_US,
             written_csw,
             final_csw) == lime_Result_Success)
         return lime_Result_Success;
@@ -715,6 +742,7 @@ lime_Result lms7002m_tune_cgen_vco_with_model(struct lms7002m_context* self, int
             LMS7002M_VCO_CMPHO_CGEN.address,
             model->lock_width,
             CGEN_SETTLE_US,
+            CGEN_CONFIRM_US,
             written_csw,
             NULL) == lime_Result_Success)
         return lime_Result_Success;
