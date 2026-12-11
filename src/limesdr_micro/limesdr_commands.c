@@ -301,8 +301,7 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
         outPacket->payload[2] = 0; // protocol version
         outPacket->payload[3] = hardware_version; // hardware version
         outPacket->payload[4] = 0; // expansion/daughter board id
-        uint64_t serial = 0;
-        EEPROM_ReadSerialNumber(&serial); // stays 0 if the identification page is not programmed
+        uint64_t serial = EEPROM_GetSerialNumber(); // read at startup and by LIME_M4_EEPROM_RELOAD
         for (int i = 17; i >= 10; --i)
         {
             outPacket->payload[i] = (serial & 0xFF); // GET_INFO serial is MSB
@@ -658,6 +657,7 @@ static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
     case LIME_M4_EEPROM_RELOAD: {
         struct eeprom_reload_payload response = { .result = lime_Result_Success, .vco_csw_models = 0 };
         response.vco_csw_models = limesdr_micro_load_vco_csw_models();
+        EEPROM_LoadSerialNumber();
         memcpy((void *)desc->data, &response, sizeof(response));
         status = LA9310_SW_CMD_STATUS_DONE;
         break;

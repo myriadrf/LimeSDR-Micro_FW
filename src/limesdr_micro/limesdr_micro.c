@@ -601,6 +601,7 @@ int limesdr_micro_initialize(void)
         initialize_i2c_expander(LA9310_FSL_I2C1);
         initialize_power_regulators(LA9310_FSL_I2C1);
         limesdr_micro_load_vco_csw_models(); // before the first CGEN tuning
+        EEPROM_LoadSerialNumber();
 
         spi_init(PRE_BOOT_PLATFORM_CLK_HZ);
 
@@ -650,6 +651,7 @@ int limesdr_micro_initialize(void)
         // the models are needed for the first CGEN tuning, before the I2C bus is set up for the new platform clock
         i2c_init(g_la9310_current_platform_clk_hz);
         limesdr_micro_load_vco_csw_models();
+        EEPROM_LoadSerialNumber();
 
         // set comms to known speeds
         spi_init(g_la9310_current_platform_clk_hz);

@@ -115,6 +115,21 @@ bool EEPROM_ReadSerialNumber(uint64_t* serial)
     return true;
 }
 
+static uint64_t cached_serial = 0;
+
+bool EEPROM_LoadSerialNumber(void)
+{
+    uint64_t serial = 0;
+    const bool valid = EEPROM_ReadSerialNumber(&serial); // stays 0 if the identification page is not programmed
+    cached_serial = serial;
+    return valid;
+}
+
+uint64_t EEPROM_GetSerialNumber(void)
+{
+    return cached_serial;
+}
+
 // M24xxx-D "Reading the lock status": an identification page write with one data byte, aborted by a START condition.
 // The data byte is acknowledged only if the identification page is not locked.
 bool EEPROM_ReadIdPageLockStatus(bool* locked)
