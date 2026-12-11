@@ -256,6 +256,27 @@ static void i2c_init(uint32_t platform_clock)
     log_bus_speed("I2C", ulLa9310_I2C_Get_Bus_Freq(LA9310_FSL_I2C1, input_clock), i2c_speed_hz);
 }
 
+// With classic sampling the DSPI samples MISO half an SCK period after the edge that launches it, and the LMS7002M's
+// MISO has to be valid by then, after its output delay and the DSPI's input synchronization (in DSPI input clocks).
+// Measured: 245.76 MHz input reads back at 20.48 MHz (6 input clocks per half period) and fails at 24.58 MHz (5),
+// 50 MHz input (the PCIe clock before the switch to MCLK1) reads back at 8.33 MHz (3) and fails at 12.5 MHz (2, bits
+// shift by one). These fit: half period >= 16 ns + 2 input clocks. The divider nearest below a requested speed does
+// not account for this, so at low input clocks a speed that the LMS7002M supports can still read back wrong.
+#define LMS7002M_SPI_MISO_DELAY_NS 16
+#define DSPI_MISO_SYNC_CLOCKS 2
+
+// The SPI speed to request from the DSPI divider for the given input clock and sample point, at most requested_hz
+static uint32_t spi_bus_speed(uint32_t input_clock, uint32_t requested_hz, uint32_t sample)
+{
+    if (sample != SPI_SPEED_SAMPLE_CLASSIC || input_clock == 0)
+        return requested_hz; // the modified formats sample later, LIME_M4_SPI_SPEED selects them for testing
+    const uint32_t half_period_clocks =
+        DSPI_MISO_SYNC_CLOCKS + (uint32_t)(((uint64_t)input_clock * LMS7002M_SPI_MISO_DELAY_NS + 999999999) / 1000000000);
+    // rounded up, so that the divider search, which rounds the divider up, picks exactly 2 * half_period_clocks
+    const uint32_t max_hz = (input_clock + 2 * half_period_clocks - 1) / (2 * half_period_clocks);
+    return requested_hz < max_hz ? requested_hz : max_hz;
+}
+
 static void spi_apply_sample(uint32_t sample)
 {
     const bool modified = sample >= SPI_SPEED_SAMPLE_MODIFIED_0;
@@ -264,14 +285,16 @@ static void spi_apply_sample(uint32_t sample)
 
 static void spi_set_clock(uint32_t platform_clock)
 {
-    vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(platform_clock), spi_speed_hz);
+    const uint32_t input_clock = SPI_CLOCK_IN_FROM_PLATFORM(platform_clock);
+    vDspiClkSet(&g_dspi, input_clock, spi_bus_speed(input_clock, spi_speed_hz, spi_sample));
     spi_apply_sample(spi_sample);
     log_bus_speed("SPI", g_dspi.ulBusClk, spi_speed_hz);
 }
 
 static void spi_init(uint32_t platform_clock)
 {
-    DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(platform_clock), spi_speed_hz);
+    const uint32_t input_clock = SPI_CLOCK_IN_FROM_PLATFORM(platform_clock);
+    DspiInit(&g_dspi, ((1 << DSPI_CS0)), input_clock, spi_bus_speed(input_clock, spi_speed_hz, spi_sample));
     spi_apply_sample(spi_sample);
     log_bus_speed("SPI", g_dspi.ulBusClk, spi_speed_hz);
 }
@@ -437,7 +460,9 @@ void limesdr_micro_set_bus_clocks(uint32_t platform_clock)
 
 void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max)
 {
-    vDspiClkSet(&g_dspi, SPI_CLOCK_IN_FROM_PLATFORM(platform_clock_max), LMS7002M_SPI_SPEED_HZ);
+    // With the divider for the highest clock, a lower actual clock only gives a slower SCK and more timing margin
+    const uint32_t input_clock = SPI_CLOCK_IN_FROM_PLATFORM(platform_clock_max);
+    vDspiClkSet(&g_dspi, input_clock, spi_bus_speed(input_clock, LMS7002M_SPI_SPEED_HZ, SPI_SPEED_SAMPLE_CLASSIC));
     spi_apply_sample(SPI_SPEED_SAMPLE_CLASSIC);
     i2c_init(platform_clock_max);
 }
@@ -605,7 +630,11 @@ int limesdr_micro_initialize(void)
         log_info("WarmStart, already on unknown DCS_CLK" LOG_EOL);
         // unknown what current DCS_CLK frequency was left over.
         // Can use any SPI speed to readback DCS_CLK, assume platform is at max freq.
-        DspiInit(&g_dspi, ((1 << DSPI_CS0)), SPI_CLOCK_IN_FROM_PLATFORM(640000000), LMS7002M_SPI_SPEED_HZ);
+        const uint32_t spi_input_max = SPI_CLOCK_IN_FROM_PLATFORM(640000000);
+        DspiInit(&g_dspi,
+            ((1 << DSPI_CS0)),
+            spi_input_max,
+            spi_bus_speed(spi_input_max, LMS7002M_SPI_SPEED_HZ, SPI_SPEED_SAMPLE_CLASSIC));
 
 #ifdef EXT_REF_CLK_FREQ
         log_info("Ext. Ref. Clk %u" LOG_EOL, EXT_REF_CLK_FREQ);
