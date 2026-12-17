@@ -361,6 +361,20 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
         outPacket->blockCount = packet->blockCount;
         break;
     }
+    case 0x31: // ADF4002_WR
+    {
+        // 3 bytes per block, MSB first, each block one 24 bit ADF4002 latch write
+        uint32_t words[sizeof(packet->payload) / 3];
+        const uint32_t count = packet->blockCount < ARRAY_SIZE(words) ? packet->blockCount : ARRAY_SIZE(words);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint8_t *block = &packet->payload[i * 3];
+            words[i] = ((uint32_t)block[0] << 16) | ((uint32_t)block[1] << 8) | block[2];
+        }
+        outPacket->status = adf4002_spi_write(&g_dspi, words, count) == 0 ? 1 : 5; // Completed : Error
+        outPacket->blockCount = count;
+        break;
+    }
     case 0x25: // I2C_WR
     {
         LMS64C_I2CWrite(packet, outPacket);

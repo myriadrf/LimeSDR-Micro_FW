@@ -51,6 +51,9 @@ struct LA931xDspiInstance;
 /// LMS7002M SPI frames (bit 31 write, address 30:16, data 15:0), each with its own chip select. miso receives the data
 /// of the read frames. @return 0, or -1 on a DSPI timeout
 int32_t lms7002m_spi_frames(struct LA931xDspiInstance *dspi, const uint32_t *mosi, uint32_t *miso, uint32_t count);
+/// ADF4002 SPI writes, 24 bit words (bits 23:0, MSB first, control bits 1:0 select the latch), each with its own LE
+/// (chip select) pulse. @return 0, or -1 on a DSPI timeout
+int32_t adf4002_spi_write(struct LA931xDspiInstance *dspi, const uint32_t *words, uint32_t count);
 
 // Sets the SPI and I2C bus dividers for a new LA9310 platform clock.
 void limesdr_micro_set_bus_clocks(uint32_t platform_clock);

@@ -67,16 +67,16 @@ int32_t lDspiHzToBaud(uint32_t *lpbr, uint32_t *lbr, uint32_t ulSpeedHz, uint32_
     return 0;
 }
 
-void vDspiClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulspi_input_clk_frequency, uint32_t ulSpeed)
+uint32_t ulDspiCtarClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulCtar, uint32_t ulspi_input_clk_frequency, uint32_t ulSpeed)
 {
     int32_t lret;
     uint32_t lBesti, lBestj;
     uint32_t ulBusSetup, ulBusClk;
 
     ulBusClk = ulspi_input_clk_frequency;
-    la9310_log_info("DSPI Clock Set: Expected speed:%lu  Bus clock:%lu " LOG_EOL, ulSpeed, ulBusClk);
-    ulBusSetup = in_dspile32(&xDspiHandle->DspiRegs->ulCtar[0]);
-    ulBusSetup = ulBusSetup & (~(DSPI_CTAR_DBR | DSPI_CTAR_PBR(0x3) | DSPI_CTAR_BR(0xf)));
+    la9310_log_info("DSPI CTAR%lu Clock Set: Expected speed:%lu  Bus clock:%lu " LOG_EOL, ulCtar, ulSpeed, ulBusClk);
+    ulBusSetup = in_dspile32(&xDspiHandle->DspiRegs->ulCtar[ulCtar]);
+    ulBusSetup = ulBusSetup & ~DSPI_CTAR_SCK_MASK;
     lret = lDspiHzToBaud(&lBesti, &lBestj, ulSpeed, ulBusClk);
 
     if (lret)
@@ -87,9 +87,31 @@ void vDspiClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulspi_input_clk_frequency,
     }
 
     ulBusSetup |= (DSPI_CTAR_PBR(lBesti) | DSPI_CTAR_BR(lBestj));
-    out_le32(&xDspiHandle->DspiRegs->ulCtar[0], ulBusSetup);
+    out_le32(&xDspiHandle->DspiRegs->ulCtar[ulCtar], ulBusSetup);
     // DBR is cleared, so SCK = input clock / (PBR * BR)
-    xDspiHandle->ulBusClk = ulBusClk / (lPbrTbl[lBesti] * lBrTbl[lBestj]);
+    return ulBusClk / (lPbrTbl[lBesti] * lBrTbl[lBestj]);
+}
+
+void vDspiClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulspi_input_clk_frequency, uint32_t ulSpeed)
+{
+    xDspiHandle->ulBusClk = ulDspiCtarClkSet(xDspiHandle, 0, ulspi_input_clk_frequency, ulSpeed);
+}
+
+void vDspiCtarConfig(la9310_dspi_t *xDspiHandle, uint32_t ulCtar, uint32_t ulCtarVal, uint32_t ulCtarXVal)
+{
+    struct DspiReg *pxReg = xDspiHandle->DspiRegs;
+    const uint32_t ulMcrVal = in_dspile32(&pxReg->ulMcr);
+
+    if (ulCtar >= ARRAY_SIZE(pxReg->ulCtarX))
+    {
+        return;
+    }
+
+    out_le32(&pxReg->ulMcr, ulMcrVal | DSPI_MCR_HALT);
+    const uint32_t ulSck = in_dspile32(&pxReg->ulCtar[ulCtar]) & DSPI_CTAR_SCK_MASK;
+    out_le32(&pxReg->ulCtar[ulCtar], (ulCtarVal & ~DSPI_CTAR_SCK_MASK) | ulSck);
+    out_le32(&pxReg->ulCtarX[ulCtar], ulCtarXVal);
+    out_le32(&pxReg->ulMcr, ulMcrVal);
 }
 
 void vDspiSetSamplePoint(la9310_dspi_t *xDspiHandle, bool bModifiedFormat, uint32_t ulSamplePoint)

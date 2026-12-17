@@ -109,6 +109,26 @@ int32_t lDspiPop(la9310_dspi_t *pxDspiHandle, uint8_t *pucData, uint32_t ulLen);
 void vDspiClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulspi_input_clk_frequency, uint32_t ulSpeed);
 
 /**
+ * @brief Sets the SCK divider of one CTAR, keeping its other fields.
+ * @param[in] xDspiHandle DSPI handler
+ * @param[in] ulCtar CTAR index, 0..7
+ * @param[in] ulspi_input_clk_frequency DSPI input clock, Hz
+ * @param[in] ulSpeed highest SCK frequency wanted, Hz
+ * @return the resulting SCK frequency, Hz
+ */
+uint32_t ulDspiCtarClkSet(la9310_dspi_t *xDspiHandle, uint32_t ulCtar, uint32_t ulspi_input_clk_frequency, uint32_t ulSpeed);
+
+/**
+ * @brief Writes the transfer attributes of a CTAR and its CTARE. The module is halted for the writes, as CTARE must not
+ * be written while it runs; call it between transfers.
+ * @param[in] xDspiHandle DSPI handler
+ * @param[in] ulCtar CTAR index, 0..1 (only these have a CTARE)
+ * @param[in] ulCtarVal CTAR value; its SCK divider fields (DBR, PBR, BR) are kept, set them with ulDspiCtarClkSet()
+ * @param[in] ulCtarXVal CTARE value
+ */
+void vDspiCtarConfig(la9310_dspi_t *xDspiHandle, uint32_t ulCtar, uint32_t ulCtarVal, uint32_t ulCtarXVal);
+
+/**
  * @brief Selects when the master samples the received data.
  * @param[in] xDspiHandle DSPI handler
  * @param[in] bModifiedFormat false: classic transfer format, true: modified transfer format (MCR[MTFE])
@@ -220,6 +240,7 @@ void vDspiSetSamplePoint(la9310_dspi_t *xDspiHandle, bool bModifiedFormat, uint3
 #define DSPI_CTAR_BR(x) ((x) & 0x0F)
 #define DSPI_CTAR_X_TRSZ (1 << 16)
 #define DSPI_CTAR_X_DTCP(x) ((x) & 0x7FF)
+#define DSPI_CTAR_SCK_MASK (DSPI_CTAR_DBR | DSPI_CTAR_PBR(0x3) | DSPI_CTAR_BR(0xf))
 
 /*
  * Status register FLAGS
@@ -240,6 +261,13 @@ void vDspiSetSamplePoint(la9310_dspi_t *xDspiHandle, bool bModifiedFormat, uint3
 #define DSPI_SR_TXPTR(x) (((x) & 0x00000F00) >> 8)
 #define DSPI_SR_RXCTR(x) (((x) & 0x000000F0) >> 4)
 #define DSPI_SR_RXPTR(x) ((x) & 0x0000000F)
+
+/*
+ * Status register extended (SREX) fields
+ *
+ */
+#define DSPI_SREX_CMDCTR(x) (((x) >> 4) & 0x1F)
+#define DSPI_SREX_CMDNXTPTR(x) ((x) & 0x0F)
 
 /**
  * DMA/interrupt request selct and enable

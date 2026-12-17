@@ -1,5 +1,6 @@
 #include "la9310_i2cAPI.h"
 #include "fsl_dspi.h"
+#include "la9310_pinmux.h"
 
 #include "io.h"
 #include "log.h"
@@ -72,27 +73,64 @@ static inline int i2c_read8(int module, uint32_t i2c_moduleAddress, uint8_t addr
 }
 
 // Reads of the DSPI status register without progress before a transfer is given up (a few ms)
-#define LMS7002M_SPI_POLL_LIMIT 100000
+#define DSPI_POLL_LIMIT 100000
+
+// The DSPI chip selects. The LMS7002M is on PCS0. The ADF4002 is on PCS3, pin SPI_CS3_B, which is muxed with GPIO_16
+// (PMUXCR0 bit 16, 0 = SPI_CS3_B). Both chip selects idle high (MCR[PCSIS]), the ADF4002 latches the 24 bits it has
+// shifted in on the rising edge of its LE, at the end of its frame.
+#define LMS7002M_SPI_CS DSPI_CS0
+#define ADF4002_SPI_CS DSPI_CS3
+#define DSPI_CS_MASK ((1 << LMS7002M_SPI_CS) | (1 << ADF4002_SPI_CS))
+#define PMUXCR0_GPIO16_PIN 16
+
+// Each chip has its own CTAR, which every frame selects together with the chip select in its PUSHR command. CTAR0 is
+// set up by DspiInit(): 32 bit frames, CPOL 0, CPHA 0, MSB first, shortest delays.
+#define LMS7002M_SPI_CTAR 0
+#define ADF4002_SPI_CTAR 1
+#define LMS7002M_SPI_CMD (DSPI_TFR_CS(LMS7002M_SPI_CS) | DSPI_TFR_CTAS(LMS7002M_SPI_CTAR))
+#define ADF4002_SPI_CMD (DSPI_TFR_CS(ADF4002_SPI_CS) | DSPI_TFR_CTAS(ADF4002_SPI_CTAR))
+
+// ADF4002: data latched on the rising CLK edge (CPOL 0, CPHA 0), MSB first, 24 bit frames ({CTARE FMSZE, CTAR FMSZ}
+// + 1). Its CLK high and low times are 25 ns min (20 MHz), CLK to LE setup 10 ns and LE pulse width 20 ns, so the PCS
+// to SCK, after SCK and after transfer delays are 3 * 4 = 12 DSPI input clocks, >= 37 ns at the highest input clock.
+#define ADF4002_SPI_SPEED_HZ 10000000
+#define ADF4002_SPI_FRAME_BITS 24
+#define ADF4002_SPI_CTAR_VAL \
+    (DSPI_CTAR_TRSZ((ADF4002_SPI_FRAME_BITS - 1) & 0xF) | DSPI_CTAR_PCSSCK(1) | DSPI_CTAR_CSSCK(1) | DSPI_CTAR_PASC(1) | \
+        DSPI_CTAR_ASC(1) | DSPI_CTAR_PDT(1) | DSPI_CTAR_DT(1))
+#define ADF4002_SPI_CTARE_VAL (DSPI_CTAR_X_TRSZ | DSPI_CTAR_X_DTCP(1))
 
 static void spi_flush_fifos(struct DspiReg *regs)
 {
+    // CLR_TXF also flushes the CMD FIFO
     const uint32_t mcr = in_dspile32(&regs->ulMcr);
     out_le32(&regs->ulMcr, mcr | DSPI_MCR_HALT);
     out_le32(&regs->ulMcr, mcr | DSPI_MCR_HALT | DSPI_MCR_CTXF | DSPI_MCR_CRXF);
     out_le32(&regs->ulMcr, mcr & ~DSPI_MCR_HALT);
 }
 
-// LMS7002M SPI frames: 32 bits, bit 31 set for a write, address in bits 30:16, data in 15:0. Each frame has its own
-// chip select (shadowed registers take effect at its end). Two frames are kept in flight, the TX FIFO holds four 16 bit
-// entries and a 32 bit frame (DSPI XSPI mode, CTAR frame size 32) takes two of them; each frame gives one RX entry.
-// miso, if not null, receives the read data of the read frames, the entries of the write frames are left as they are.
+// SPI frames of 17 to 32 bits for the chip that cmd (PUSHR command bits: chip select and CTAR) selects. Each frame has
+// its own chip select assertion. Two frames are kept in flight: the TX FIFO holds four 16 bit entries and a frame
+// longer than 16 bits (DSPI XSPI mode) takes two of them; each frame gives one RX entry.
+// In XSPI mode the CMD FIFO fills separately from the TX FIFO, every write of the command half of PUSHR adds a command,
+// and a command is used up by one frame (CTARE DTCP 1). So only the first entry of a frame carries the command (32 bit
+// write), the second one, bits 31:16 of the frame, is a 16 bit write of the data half. Two commands per frame leave
+// stale commands behind, which would send a later frame to the wrong chip select; the CMD FIFO is also flushed when
+// the chip select changes.
+// miso, if not null, receives the data of the frames whose mosi has no bit of write_mask set.
 // Returns 0, or -1 if the DSPI stopped making progress (its FIFOs are flushed then, the rest of the frames are lost).
-int32_t lms7002m_spi_frames(la9310_dspi_t *dspi, const uint32_t *mosi, uint32_t *miso, uint32_t count)
+static int32_t dspi_frames(
+    la9310_dspi_t *dspi, uint32_t cmd, const uint32_t *mosi, uint32_t *miso, uint32_t write_mask, uint32_t count, const char *chip)
 {
+    // The command of the last transfer, chip select switching flushes the CMD FIFO. SREX[CMDCTR] does not go back to 0
+    // after a transfer on this chip (it reads 1, 2, 3, 3 after 1, 2, 3, 5 frames, while CMDNXTPTR advances by one per
+    // frame), so it can't tell whether commands are left over.
+    static uint32_t last_cmd = UINT32_MAX;
     struct DspiReg *regs = dspi->DspiRegs;
     uint32_t sr = in_dspile32(&regs->ulSr);
-    if (DSPI_SR_TXCTR(sr) != 0 || DSPI_SR_RXCTR(sr) != 0)
-        spi_flush_fifos(regs); // left over from an earlier failed transfer
+    if (cmd != last_cmd || DSPI_SR_TXCTR(sr) != 0 || DSPI_SR_RXCTR(sr) != 0)
+        spi_flush_fifos(regs); // another chip select, or left over from an earlier failed transfer
+    last_cmd = cmd;
 
     uint32_t sent = 0;
     uint32_t received = 0;
@@ -103,23 +141,23 @@ int32_t lms7002m_spi_frames(la9310_dspi_t *dspi, const uint32_t *mosi, uint32_t 
         if (DSPI_SR_RXCTR(sr) != 0)
         {
             const uint32_t rx = in_dspile32(&regs->ulRfr);
-            if (miso && !(mosi[received] & (1UL << 31)))
+            if (miso && !(mosi[received] & write_mask))
                 miso[received] = rx & 0xFFFF;
             ++received;
             polls = 0;
         }
         else if (sent < count && sent - received < 2 && DSPI_SR_TXCTR(sr) <= DSPI_TX_FIFO_SIZE - 2)
         {
-            // same entry order as lDspiPush(): bits 15:0 first, then the command bits 31:16
+            // the first entry popped forms bits 15:0 of the frame
             const uint32_t frame = mosi[sent];
-            out_le32(&regs->ulTfr, DSPI_TFR_CS(DSPI_CS0) | (frame & 0xFFFF));
-            out_le32(&regs->ulTfr, DSPI_TFR_CS(DSPI_CS0) | (frame >> 16));
+            out_le32(&regs->ulTfr, cmd | (frame & 0xFFFF));
+            out_le16((volatile uint16_t *)&regs->ulTfr, (uint16_t)(frame >> 16));
             ++sent;
             polls = 0;
         }
-        else if (++polls > LMS7002M_SPI_POLL_LIMIT)
+        else if (++polls > DSPI_POLL_LIMIT)
         {
-            log_err("LMS7002M SPI timeout, %lu/%lu frames, SR %08lx" LOG_EOL, received, count, sr);
+            log_err("%s SPI timeout, %lu/%lu frames, SR %08lx" LOG_EOL, chip, received, count, sr);
             spi_flush_fifos(regs);
             return -1;
         }
@@ -127,6 +165,18 @@ int32_t lms7002m_spi_frames(la9310_dspi_t *dspi, const uint32_t *mosi, uint32_t 
     // the transfer flags are not used here, clear them for lDspiPush(), which waits for TCF
     out_le32(&regs->ulSr, DSPI_SR_TCF | DSPI_SR_EOQF | DSPI_SR_RFDF);
     return 0;
+}
+
+// LMS7002M SPI frames: 32 bits, bit 31 set for a write, address in bits 30:16, data in 15:0.
+// miso, if not null, receives the read data of the read frames, the entries of the write frames are left as they are.
+int32_t lms7002m_spi_frames(la9310_dspi_t *dspi, const uint32_t *mosi, uint32_t *miso, uint32_t count)
+{
+    return dspi_frames(dspi, LMS7002M_SPI_CMD, mosi, miso, 1UL << 31, count, "LMS7002M");
+}
+
+int32_t adf4002_spi_write(la9310_dspi_t *dspi, const uint32_t *words, uint32_t count)
+{
+    return dspi_frames(dspi, ADF4002_SPI_CMD, words, NULL, 0, count, "ADF4002");
 }
 
 static int spi16_transact(const uint32_t *mosi, uint32_t *miso, uint32_t count, void *userData)
@@ -283,18 +333,36 @@ static void spi_apply_sample(uint32_t sample)
     vDspiSetSamplePoint(&g_dspi, modified, modified ? sample - SPI_SPEED_SAMPLE_MODIFIED_0 : 0);
 }
 
+// The ADF4002 runs at its own speed, LIME_M4_SPI_SPEED only changes the LMS7002M's
+static void adf4002_spi_set_clock(uint32_t input_clock)
+{
+    const uint32_t hz = ulDspiCtarClkSet(&g_dspi, ADF4002_SPI_CTAR, input_clock, ADF4002_SPI_SPEED_HZ);
+    log_bus_speed("ADF4002 SPI", hz, ADF4002_SPI_SPEED_HZ);
+}
+
 static void spi_set_clock(uint32_t platform_clock)
 {
     const uint32_t input_clock = SPI_CLOCK_IN_FROM_PLATFORM(platform_clock);
     vDspiClkSet(&g_dspi, input_clock, spi_bus_speed(input_clock, spi_speed_hz, spi_sample));
     spi_apply_sample(spi_sample);
     log_bus_speed("SPI", g_dspi.ulBusClk, spi_speed_hz);
+    adf4002_spi_set_clock(input_clock);
+}
+
+// Sets up the DSPI with both chip selects idle high, the ADF4002's CTAR and its chip select pin
+static void spi_dspi_init(uint32_t input_clock, uint32_t lms7002m_hz)
+{
+    DspiInit(&g_dspi, DSPI_CS_MASK, input_clock, lms7002m_hz);
+    vDspiCtarConfig(&g_dspi, ADF4002_SPI_CTAR, ADF4002_SPI_CTAR_VAL, ADF4002_SPI_CTARE_VAL);
+    adf4002_spi_set_clock(input_clock);
+    // SPI_CS3_B (reset default) instead of GPIO_16, after PCSIS has made the DSPI drive it high
+    vGpioSetPinMuxSingle(PMUXCR0_GPIO16_PIN, SET_MUX_NON_GPIO_MODE);
 }
 
 static void spi_init(uint32_t platform_clock)
 {
     const uint32_t input_clock = SPI_CLOCK_IN_FROM_PLATFORM(platform_clock);
-    DspiInit(&g_dspi, ((1 << DSPI_CS0)), input_clock, spi_bus_speed(input_clock, spi_speed_hz, spi_sample));
+    spi_dspi_init(input_clock, spi_bus_speed(input_clock, spi_speed_hz, spi_sample));
     spi_apply_sample(spi_sample);
     log_bus_speed("SPI", g_dspi.ulBusClk, spi_speed_hz);
 }
@@ -464,6 +532,7 @@ void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max)
     const uint32_t input_clock = SPI_CLOCK_IN_FROM_PLATFORM(platform_clock_max);
     vDspiClkSet(&g_dspi, input_clock, spi_bus_speed(input_clock, LMS7002M_SPI_SPEED_HZ, SPI_SPEED_SAMPLE_CLASSIC));
     spi_apply_sample(SPI_SPEED_SAMPLE_CLASSIC);
+    adf4002_spi_set_clock(input_clock);
     i2c_init(platform_clock_max);
 }
 
@@ -632,10 +701,7 @@ int limesdr_micro_initialize(void)
         // unknown what current DCS_CLK frequency was left over.
         // Can use any SPI speed to readback DCS_CLK, assume platform is at max freq.
         const uint32_t spi_input_max = SPI_CLOCK_IN_FROM_PLATFORM(640000000);
-        DspiInit(&g_dspi,
-            ((1 << DSPI_CS0)),
-            spi_input_max,
-            spi_bus_speed(spi_input_max, LMS7002M_SPI_SPEED_HZ, SPI_SPEED_SAMPLE_CLASSIC));
+        spi_dspi_init(spi_input_max, spi_bus_speed(spi_input_max, LMS7002M_SPI_SPEED_HZ, SPI_SPEED_SAMPLE_CLASSIC));
 
 #ifdef EXT_REF_CLK_FREQ
         log_info("Ext. Ref. Clk %u" LOG_EOL, EXT_REF_CLK_FREQ);
