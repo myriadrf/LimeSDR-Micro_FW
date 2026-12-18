@@ -3,8 +3,14 @@ add_library(lms7002m STATIC lms7002m.c vco_csw.c vco_scan.c calibrations.c priva
 set_target_properties(lms7002m PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 # deny usage of floating point operations, ideally everything should be done using integers only
+# (-mgeneral-regs-only exists for Arm only since GCC 9, so it is added only where the compiler takes it)
+include(CheckCCompilerFlag)
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(lms7002m PRIVATE -mgeneral-regs-only -fvisibility=hidden)
+    check_c_compiler_flag(-mgeneral-regs-only LMS7002M_HAS_GENERAL_REGS_ONLY)
+    if(LMS7002M_HAS_GENERAL_REGS_ONLY)
+        target_compile_options(lms7002m PRIVATE -mgeneral-regs-only)
+    endif()
+    target_compile_options(lms7002m PRIVATE -fvisibility=hidden)
 elseif(CMAKE_C_COMPILER_ID STREQUAL "Clang")
     target_compile_options(lms7002m PRIVATE -mno-sse)
 endif()
