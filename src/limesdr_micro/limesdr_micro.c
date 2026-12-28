@@ -404,12 +404,18 @@ void limesdr_micro_set_frequency_sx(const struct sx_frequency_payload *request, 
 {
     memset(status, 0, sizeof(*status));
     status->core_clock_hz = M4_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz);
-    if (request->reserved != 0 || request->is_tx > 1)
+    if (request->frequency_frac >= (1u << 20) || request->is_tx > 1)
     {
         status->result = lime_Result_InvalidValue;
         return;
     }
+    if (request->frequency_hz > UINT32_MAX) // far above the LO range, would overflow the fixed point format
+    {
+        status->result = lime_Result_OutOfRange;
+        return;
+    }
     const bool is_tx = request->is_tx != 0;
+    const uint64_t lo_q20 = LMS7002M_HZ_TO_Q20(request->frequency_hz) | request->frequency_frac;
 
     // same steps as the host's LMS7002M_SDRDevice::SetFrequency(). The cycle counter wraps after 2^24 cycles
     // (68 ms at 245.76 MHz), longer than an exhaustive CSW search.
@@ -417,13 +423,13 @@ void limesdr_micro_set_frequency_sx(const struct sx_frequency_payload *request, 
     spi_stat_cycles = 0;
     sleep_stat_cycles = 0;
     const uint32_t start = profiling_cycles_read();
-    const uint64_t other_lo = lms7002m_get_frequency_sx(rfsoc, !is_tx);
+    const uint64_t other_lo_q20 = lms7002m_get_frequency_sx_q20(rfsoc, !is_tx);
     const uint32_t tune_start = profiling_cycles_read();
-    const lime_Result result = lms7002m_set_frequency_sx(rfsoc, is_tx, request->frequency_hz);
+    const lime_Result result = lms7002m_set_frequency_sx_q20(rfsoc, is_tx, lo_q20);
     status->tune_cycles = profiling_cycles_elapsed(tune_start);
     // the read back LO frequency might not exactly match the requested one, compare with some margin
-    const uint64_t diff = other_lo > request->frequency_hz ? other_lo - request->frequency_hz : request->frequency_hz - other_lo;
-    const bool tdd = diff <= 20;
+    const uint64_t diff_q20 = other_lo_q20 > lo_q20 ? other_lo_q20 - lo_q20 : lo_q20 - other_lo_q20;
+    const bool tdd = diff_q20 <= LMS7002M_HZ_TO_Q20(20);
     const lime_Result tdd_result = lms7002m_enable_sxtdd(rfsoc, tdd);
     status->total_cycles = profiling_cycles_elapsed(start);
     status->spi_frames = spi_stat_frames;
@@ -536,7 +542,7 @@ void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max)
     i2c_init(platform_clock_max);
 }
 
-// Routes MCLK1 (= DCS_CLK) as mclk1.h describes, at dcs_clk_hz, from whatever routing the LMS7002M has now:
+// Routes MCLK1 (= DCS_CLK) as mclk1.h describes, at dcs_clk_q20 (units of 2^-20 Hz), from whatever routing the LMS7002M has now:
 // the previous firmware run can have left another one (older firmware used RxTSPCLKA with CGEN = 4 * DCS_CLK).
 //
 // While the LA9310 platform runs from MCLK1, MCLK1 must neither stop nor overshoot:
@@ -552,9 +558,10 @@ void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max)
 //   platform clock, with the default (known good) SPI settings, even if LIME_M4_SPI_SPEED selected other ones.
 //
 // @param platform_on_mclk1 false while the platform still runs from the PCIe clock, before the clock switch.
-static lime_Result mclk1_configure(uint32_t dcs_clk_hz, bool platform_on_mclk1)
+static lime_Result mclk1_configure(uint64_t dcs_clk_q20, bool platform_on_mclk1)
 {
-    const uint32_t cgen_hz = MCLK1_CGEN_HZ(dcs_clk_hz);
+    const uint64_t cgen_q20 = MCLK1_CGEN_HZ(dcs_clk_q20);
+    const uint32_t cgen_hz = (cgen_q20 + 0xFFFFF) >> 20; // rounded up, for the bus clock limits
 
     // Power the AFE, ADC1 and DAC1 and their channel A paths, keeping the other fields of these registers.
     const uint16_t afe = lms7002m_spi_read(rfsoc, LMS7002M_PD_AFE.address);
@@ -573,7 +580,7 @@ static lime_Result mclk1_configure(uint32_t dcs_clk_hz, bool platform_on_mclk1)
         limesdr_micro_set_transient_bus_clocks(transient_max);
     }
 
-    lime_Result result = lms7002m_set_frequency_cgen(rfsoc, cgen_hz);
+    lime_Result result = lms7002m_set_frequency_cgen_q20(rfsoc, cgen_q20);
     // On failure the actual platform clock is unknown, so keep the conservative bus clocks.
     if (result != lime_Result_Success)
     {
@@ -600,37 +607,42 @@ static lime_Result mclk1_configure(uint32_t dcs_clk_hz, bool platform_on_mclk1)
 
     if (platform_on_mclk1)
     {
-        g_la9310_current_platform_clk_hz = PLATFORM_CLOCK_FROM_DCS(dcs_clk_hz);
+        g_la9310_current_platform_clk_hz = (PLATFORM_CLOCK_FROM_DCS(dcs_clk_q20) + 0x80000) >> 20;
         limesdr_micro_set_bus_clocks(g_la9310_current_platform_clk_hz);
     }
     return result;
 }
 
-int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint32_t dac_rate_mask)
+void limesdr_micro_update_ppsdo_clock(void)
 {
-    if (dcs_clk_hz == 0)
+    const uint64_t dcs_clk_q20 = MCLK1_FROM_CGEN_HZ(lms7002m_get_frequency_cgen_q20(rfsoc));
+    ppsdo_set_clock_frequency_q20(&ppsdo, PHYTIMER_CLOCK_IN_FROM_PLATFORM(PLATFORM_CLOCK_FROM_DCS(dcs_clk_q20)));
+}
+
+int limesdr_micro_set_dcs_clk_q20(uint64_t dcs_clk_q20, uint32_t adc_rate_mask, uint32_t dac_rate_mask)
+{
+    if (dcs_clk_q20 == 0)
         return lime_Result_InvalidValue;
 
     // No clear limits are known. LA9310 seems to be able to operate with DCS_CLK as low as 15MHz.
     // Going lower is possible, but appears to start to introduce digital noise in AXIQ data.
     // The ADC spec minimum is 20Msps, that would represent 40MHz DCS_CLK.
     // Practically ADC seems to work fine down to 7.5Msps, going below that starts to increasingly distort ADC samples.
-    if (dcs_clk_hz < 15e6 || dcs_clk_hz > LA9310_DCS_CLK_MAX_HZ)
+    if (dcs_clk_q20 < LMS7002M_HZ_TO_Q20(15000000) || dcs_clk_q20 > LMS7002M_HZ_TO_Q20(LA9310_DCS_CLK_MAX_HZ))
         return lime_Result_OutOfRange;
-    log_info("Set DCS_CLK %lu" LOG_EOL, dcs_clk_hz);
+    log_info("Set DCS_CLK %lu" LOG_EOL, (uint32_t)(dcs_clk_q20 >> 20));
 
     // Let pending UART TX finish at the current baud rate before the clock changes
     vSerialWaitTxEmpty((void *)UART_BASEADDR, UART_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz));
 
     // also sets the SPI and I2C buses for the new platform clock
-    lime_Result result = mclk1_configure(dcs_clk_hz, true);
+    lime_Result result = mclk1_configure(dcs_clk_q20, true);
     if (result != lime_Result_Success)
         return result;
-    const uint32_t platform_clock = PLATFORM_CLOCK_FROM_DCS(dcs_clk_hz);
-    ppsdo_set_clock_frequency(&ppsdo, PHYTIMER_CLOCK_IN_FROM_PLATFORM(platform_clock));
+    limesdr_micro_update_ppsdo_clock();
 
     // UART bus
-    gps_set_uart_clock(UART_CLOCK_IN_FROM_PLATFORM(platform_clock));
+    gps_set_uart_clock(UART_CLOCK_IN_FROM_PLATFORM(g_la9310_current_platform_clk_hz));
 
     // ADC/DAC sample rate
     vDcsInit(LA9310_ADC_MASK, adc_rate_mask, LA9310_DAC_MASK, dac_rate_mask);
@@ -688,7 +700,7 @@ int limesdr_micro_initialize(void)
 #endif
         log_info("Config MCLK1/DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
         // the platform switches from the PCIe clock to MCLK1 in the host handshake, main.c sets the buses then
-        lime_Result result = mclk1_configure(LA9310_DCS_CLK_HZ, false);
+        lime_Result result = mclk1_configure(LMS7002M_HZ_TO_Q20(LA9310_DCS_CLK_HZ), false);
         if (result != lime_Result_Success)
         {
             log_err("MCLK1 fail" LOG_EOL);
@@ -725,7 +737,7 @@ int limesdr_micro_initialize(void)
         // no need to reinitialize power regulators, they are not modified after initial setup, so should be good from previous run
         log_info("Config MCLK1/DCS_CLK %u" LOG_EOL, LA9310_DCS_CLK_HZ);
         // platform clock is already running from MCLK1; this also sets the SPI and I2C buses for the new clock
-        lime_Result result = mclk1_configure(LA9310_DCS_CLK_HZ, true);
+        lime_Result result = mclk1_configure(LMS7002M_HZ_TO_Q20(LA9310_DCS_CLK_HZ), true);
         if (result != lime_Result_Success)
         {
             log_err("MCLK1 fail" LOG_EOL);

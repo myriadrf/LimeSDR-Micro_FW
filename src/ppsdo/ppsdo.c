@@ -307,7 +307,7 @@ void ppsdo_initialize(ppsdo_context_t *ctx, ppsdo_dac_write_t dac_write, ppsdo_d
     pps_counter_reset(&ctx->pps_100s);
     ctx->pps_1s.last_deviation = ctx->pps_10s.last_deviation = ctx->pps_100s.last_deviation = 0;
     ctx->pps_1s.last_valid = ctx->pps_10s.last_valid = ctx->pps_100s.last_valid = false;
-    ppsdo_set_clock_frequency(ctx, ppsdo_clock_hz);
+    ppsdo_set_clock_frequency_q20(ctx, (uint64_t)ppsdo_clock_hz << 20);
 
     pps_out_initialize();
 
@@ -418,16 +418,23 @@ void ppsdo_process(ppsdo_context_t *ctx)
         pps_counter_reset(&ctx->pps_100s);
 }
 
-void ppsdo_set_clock_frequency(ppsdo_context_t *ctx, uint32_t freq_hz)
+// Expected ticks over a window of seconds, rounded to nearest
+static uint64_t ticks_in_window(uint64_t freq_q20, uint32_t seconds)
 {
+    return (freq_q20 * seconds + 0x80000) >> 20;
+}
+
+void ppsdo_set_clock_frequency_q20(ppsdo_context_t *ctx, uint64_t freq_q20)
+{
+    const uint32_t freq_hz = ticks_in_window(freq_q20, 1);
     // The calibration slope is in DAC counts per clock tick, rescale it to the new tick rate.
     if (ppsdo_clock_hz != 0 && freq_hz != 0)
         ctx->trimdac_cal_line.slope *= (float)ppsdo_clock_hz / (float)freq_hz;
     ppsdo_clock_hz = freq_hz;
 
     ctx->pps_1s.clock_target = freq_hz;
-    ctx->pps_10s.clock_target = (uint64_t)freq_hz * 10;
-    ctx->pps_100s.clock_target = (uint64_t)freq_hz * 100;
+    ctx->pps_10s.clock_target = ticks_in_window(freq_q20, 10);
+    ctx->pps_100s.clock_target = ticks_in_window(freq_q20, 100);
     pps_in_max_deviation = (uint32_t)((uint64_t)freq_hz * PPS_INTERVAL_MAX_DEVIATION_PPM / 1000000);
     pps_in_min_delta = freq_hz / 2;
 

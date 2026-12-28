@@ -63,6 +63,10 @@ void limesdr_micro_set_bus_clocks(uint32_t platform_clock);
 void limesdr_micro_set_transient_bus_clocks(uint32_t platform_clock_max);
 
 /// @param adc_rate_mask, dac_rate_mask Converters that run at half of DCS_CLK, a set bit selects half rate.
-int limesdr_micro_set_dcs_clk(uint32_t dcs_clk_hz, uint32_t adc_rate_mask, uint32_t dac_rate_mask);
+/// @param dcs_clk_q20 DCS_CLK frequency in units of 2^-20 Hz (LMS7002M_HZ_TO_Q20())
+int limesdr_micro_set_dcs_clk_q20(uint64_t dcs_clk_q20, uint32_t adc_rate_mask, uint32_t dac_rate_mask);
+
+/// Sets the PPSDO's expected clock to the actual frequency CGEN makes, which is the nearest PLL step to the requested one.
+void limesdr_micro_update_ppsdo_clock(void);
 
 #endif

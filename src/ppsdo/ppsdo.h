@@ -69,7 +69,8 @@ bool ppsdo_enable(ppsdo_context_t *ctx, bool enable);
 /* Runs the tuning state machine on a captured PPS interval. Must be called from
    task context (it performs I2C transfers), from the same thread as other I2C users. */
 void ppsdo_process(ppsdo_context_t *ctx);
-void ppsdo_set_clock_frequency(ppsdo_context_t *ctx, uint32_t freq_hz);
+/// @param freq_q20 Frequency of the PPS timestamps' clock in units of 2^-20 Hz. The fraction counts in the 10 s and 100 s windows.
+void ppsdo_set_clock_frequency_q20(ppsdo_context_t *ctx, uint64_t freq_q20);
 
 uint32_t ppsdo_get_clock_frequency(void);
 void ppsdo_set_tolerance(ppsdo_context_t *ctx, uint32_t tolerance_ppb);

@@ -431,7 +431,8 @@ static lime_Result ConfigureReferenceClock(uint32_t clk_hz, bool external)
     }
     bool isExtClkUsed = IsExternalRefClkUsed();
 
-    uint32_t currentCGEN_Hz = lms7002m_get_frequency_cgen(rfsoc);
+    const uint64_t currentCGEN_q20 = lms7002m_get_frequency_cgen_q20(rfsoc); // restored exactly, it sets the sample rate
+    const uint32_t currentCGEN_Hz = (currentCGEN_q20 + 0xFFFFF) >> 20; // rounded up, for the limits
     uint32_t pretuneCGEN_Hz;
     if (clk_hz < currentRefClk)
     {
@@ -469,17 +470,19 @@ static lime_Result ConfigureReferenceClock(uint32_t clk_hz, bool external)
     lms7002m_set_reference_clock(rfsoc, clk_hz);
 
     // retune with new reference clock values
-    status = lms7002m_set_frequency_cgen(rfsoc, currentCGEN_Hz);
+    status = lms7002m_set_frequency_cgen_q20(rfsoc, currentCGEN_q20);
     if (status != lime_Result_Success)
     {
         // revert back to original settings
         UseExternalReferenceClock(isExtClkUsed);
         lms7002m_set_reference_clock(rfsoc, currentRefClk);
-        if (lms7002m_set_frequency_cgen(rfsoc, currentCGEN_Hz) != lime_Result_Success)
+        if (lms7002m_set_frequency_cgen_q20(rfsoc, currentCGEN_q20) != lime_Result_Success)
             return status; // the platform clock is unknown, keep the conservative bus clocks
     }
     // CGEN is back at currentCGEN_Hz, the platform clock did not change
     limesdr_micro_set_bus_clocks(g_la9310_current_platform_clk_hz);
+    // but the nearest PLL step can be a different one with the new reference clock
+    limesdr_micro_update_ppsdo_clock();
     return status;
 }
 
@@ -562,7 +565,10 @@ static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
         break;
     }
     case LIME_M4_SET_SYSTEM_CLOCK_FREQUENCY: {
-        desc->data[0] = limesdr_micro_set_dcs_clk(desc->data[0], desc->data[1], desc->data[2]);
+        const uint32_t adc_mask_frac = desc->data[1];
+        const uint64_t dcs_clk_q20 = LMS7002M_HZ_TO_Q20(desc->data[0]) | (adc_mask_frac >> LIME_M4_SYSTEM_CLOCK_FRAC_SHIFT);
+        const uint32_t adc_rate_mask = adc_mask_frac & ((1u << LIME_M4_SYSTEM_CLOCK_FRAC_SHIFT) - 1);
+        desc->data[0] = limesdr_micro_set_dcs_clk_q20(dcs_clk_q20, adc_rate_mask, desc->data[2]);
         status = LA9310_SW_CMD_STATUS_DONE;
         break;
     }
