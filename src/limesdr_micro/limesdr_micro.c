@@ -783,6 +783,9 @@ int limesdr_micro_initialize(void)
             lms7002m_spi_write(rfsoc, defaults[i * 2], value);
     }
 
+    // The LMS7002M keeps its registers over a firmware reload, and the AGC (rx_agc.h) starts turned off
+    lms7002m_spi_modify_csr(rfsoc, LMS7002M_TRX_GAIN_SRC, 0);
+
     const uint16_t xo_dac = ReadXODAC_EEPROM();
     SetXODAC(xo_dac);
     log_info("ClockInit done" LOG_EOL);

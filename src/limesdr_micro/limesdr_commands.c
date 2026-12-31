@@ -24,6 +24,7 @@
 #include "m4_commands.h"
 
 #include "eeprom.h"
+#include "rx_agc.h"
 #include "timer64.h"
 #include "ppsdo/ppsdo.h"
 #include "ppsdo/gps.h"
@@ -311,8 +312,9 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
     }
     case 0x21: // LMS7002_WR
     {
-        uint32_t frames[sizeof(packet->payload) / sizeof(uint32_t)];
-        const uint32_t count = packet->blockCount < ARRAY_SIZE(frames) ? packet->blockCount : ARRAY_SIZE(frames);
+        enum { maxCount = sizeof(packet->payload) / sizeof(uint32_t) };
+        uint32_t frames[maxCount * RX_AGC_HOST_WRITE_MAX_FRAMES];
+        const uint32_t count = packet->blockCount < maxCount ? packet->blockCount : maxCount;
         uint32_t frameCount = 0;
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -322,7 +324,7 @@ static int ProcessLMS64C_Command(const void* dataIn, void* dataOut)
             // The response carries the value that was written, or the requested one if the write was dropped.
             uint16_t value = requested;
             if (mclk1_filter_host_write(addr & 0x7FFF, &value))
-                frames[frameCount++] = (1UL << 31) | ((uint32_t)(addr & 0x7FFF) << 16) | value;
+                frameCount += rx_agc_host_write(addr & 0x7FFF, &value, &frames[frameCount]);
             else
                 log_dbg("LMS7002M 0x%04x: host write 0x%04x dropped" LOG_EOL, addr & 0x7FFF, requested);
             if (value != requested)
@@ -747,11 +749,29 @@ static void HandleCommand(volatile struct la9310_sw_cmd_desc *desc)
         status = LA9310_SW_CMD_STATUS_DONE;
         break;
     }
+    case LIME_M4_RX_AGC_CONFIG: {
+        struct rx_agc_config_payload request;
+        struct rx_agc_status_payload response;
+        memcpy(&request, (void *)desc->data, sizeof(request));
+        rx_agc_configure(&request, &response);
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
+    case LIME_M4_RX_AGC_GET_STATUS: {
+        struct rx_agc_status_payload response;
+        rx_agc_get_status(&response);
+        memcpy((void *)desc->data, &response, sizeof(response));
+        status = LA9310_SW_CMD_STATUS_DONE;
+        break;
+    }
     default:
         log_err("sw cmd not implemented: %lu" LOG_EOL, desc->cmd);
         status = LA9310_SW_CMD_STATUS_ERROR;
         break;
     }
+    if (desc->cmd == LIME_M4_LMS7002M_POLL)
+        rx_agc_mac_changed(); // writes any registers. The other commands restore the MAC
     desc->status = status;
 }
 
@@ -764,6 +784,7 @@ void ServiceCommands()
     {
         ppsdo_process(&ppsdo);
         gps_process();
+        rx_agc_process();
         if (pxCmdDesc->status != LA9310_SW_CMD_STATUS_POSTED)
             continue;
 

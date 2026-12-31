@@ -5,6 +5,7 @@ target_sources(limesdr-micro-m4 PRIVATE
     limesdr_commands.c
     eeprom.c
     leds.c
+    rx_agc.c
     timer64.c
 )
 
